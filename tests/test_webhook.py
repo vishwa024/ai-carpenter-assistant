@@ -685,5 +685,84 @@ class TestWhatsAppChannel(unittest.TestCase):
         self.assertIn("address", reply3.lower())
 
 
+
+    def test_material_and_measurements_not_re_asked(self):
+        """Verify that when customer provides material and measurements ('soild teak and 10x4'),
+        the agent directly quotes the preferred material and dimensions and never re-asks for them."""
+        agent = CarpenterAgent(SessionStore())
+        phone = "919999900095"
+
+        # Turn 1: Customer asks to build cabinet
+        r1 = agent.process_message(phone, "i want to build a cabinate")
+        self.assertIn("Custom Storage Cabinet", r1["response_text"])
+
+        # Turn 2: Customer provides material and dimensions together
+        r2 = agent.process_message(phone, "soild teak and 10x4")
+        reply2 = r2["response_text"]
+        s2 = agent.sessions.get(phone)
+
+        self.assertEqual(s2.dimensions, "10x4")
+        self.assertIn("First-Grade Teak (Sagwan)", s2.preferred_materials)
+        self.assertIn("40 sq.ft", reply2)
+        self.assertIn("Solid Teak", reply2)
+        self.assertIn("96,000", reply2)
+        self.assertNotIn("What is the approximate size", reply2)
+        self.assertNotIn("share these 4 details", reply2)
+        self.assertNotIn("Approximate Measurements", reply2)
+        self.assertNotIn("Preferred Material", reply2)
+
+
+    def test_appointment_and_multi_item_inquiries_flow(self):
+        """Verify the complete multi-turn flow:
+        - Bargaining counter-offer acceptance ('yes')
+        - Custom appointment rescheduling ('sunday 1:00 PM')
+        - New inquiry while visit requested ('i want 2 beds king size') is not treated as an address
+        - Multi-item inquiry ('and cabinate??') is answered with quote
+        - Address submission confirms visit with the correct custom slot
+        - Courtesy closing reflects the customer's actual confirmed slot."""
+        agent = CarpenterAgent(SessionStore())
+        phone = "919999900096"
+
+        # 1. Sofa inquiry
+        agent.process_message(phone, "I want to make 3 sofa")
+        # 2. Budget negotiation
+        agent.process_message(phone, "my budget is 15000")
+        # 3. Accept visit
+        r3 = agent.process_message(phone, "yes")
+        self.assertIn("home visit", r3["response_text"].lower())
+
+        # 4. Custom slot
+        r4 = agent.process_message(phone, "sunday 1:00 PM")
+        self.assertIn("Sunday at 1:00 PM", r4["response_text"])
+
+        # 5. Inquire about beds (must NOT be treated as an address)
+        r5 = agent.process_message(phone, "i want 2 beds king size")
+        s5 = agent.sessions.get(phone)
+        self.assertEqual(s5.project_type, "Custom Storage Bed")
+        self.assertNotEqual(s5.site_address, "i want 2 beds king size")
+        self.assertIn("Custom Storage Bed", r5["response_text"])
+        self.assertIn("King Size", r5["response_text"])
+        self.assertNotIn("Booking confirmed", r5["response_text"])
+
+        # 6. Inquire about cabinet
+        r6 = agent.process_message(phone, "and cabinate??")
+        s6 = agent.sessions.get(phone)
+        self.assertEqual(s6.project_type, "Custom Storage Cabinet")
+        self.assertIn("Custom Storage Cabinet", r6["response_text"])
+
+        # 7. Submit address
+        r7 = agent.process_message(phone, "gneshplaza B wing, nehrunager,ahmedabad")
+        s7 = agent.sessions.get(phone)
+        self.assertEqual(s7.appointment_status, "confirmed")
+        self.assertIn("Booking confirmed", r7["response_text"])
+        self.assertIn("Sunday at 1:00 PM", r7["response_text"])
+        self.assertIn("gneshplaza B wing", r7["response_text"])
+
+        # 8. Thank you
+        r8 = agent.process_message(phone, "ok thankyou")
+        self.assertIn("Sunday at 1:00 PM", r8["response_text"])
+        self.assertNotIn("Saturday at 11:30 AM", r8["response_text"])
+
+
 if __name__ == "__main__":
     unittest.main()

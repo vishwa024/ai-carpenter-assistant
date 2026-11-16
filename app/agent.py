@@ -297,8 +297,8 @@ def parse_dimension_details(dim_str: Optional[str], text_lower: str = "") -> Dic
     if q_match:
         res["quantity"] = int(q_match.group(1))
 
-    # Parse rectangular dimensions (e.g. 10*20, 10x20, 10 by 20, 12x9, 4x4, 10×10)
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:x|X|×|\*|by|બાય|बाय)\s*(\d+(?:\.\d+)?)", target)
+    # Parse rectangular dimensions (e.g. 10*20, 10x20, 10 by 20, 10 ft by 8 ft, 12x9, 4x4, 10×10)
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*(\d+(?:\.\d+)?)", target)
     if match:
         l = float(match.group(1))
         w = float(match.group(2))
@@ -311,6 +311,13 @@ def parse_dimension_details(dim_str: Optional[str], text_lower: str = "") -> Dic
         else:
             res["sqft"] = round(l * w, 1)
             res["unit"] = "ft"
+        return res
+
+    # Single square feet (e.g. 100 sqft, 120 sq.ft)
+    sqft_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b", target)
+    if sqft_m:
+        val = float(sqft_m.group(1))
+        res["sqft"] = round(val, 1)
         return res
 
     # Seater / sofa count (e.g. '3 seater', '3 sofa', '5 seater', '3 seat', '3-seater')
@@ -350,6 +357,10 @@ def calculate_turnkey_quote(
         total_lam = int(round(total_sqft * rate_lam))
         rate_pu = 1750
         total_pu = int(round(total_sqft * rate_pu))
+        rate_teak = 2400
+        total_teak = int(round(total_sqft * rate_teak))
+        rate_sheesham = 2100
+        total_sheesham = int(round(total_sqft * rate_sheesham))
 
         # Itemized breakdown for Laminate
         mat_lam = int(round(total_lam * 0.50))
@@ -387,6 +398,10 @@ def calculate_turnkey_quote(
                 "transport": transport_pu,
             },
             "timeline": timeline,
+            "rate_teak": rate_teak,
+            "total_teak": total_teak,
+            "rate_sheesham": rate_sheesham,
+            "total_sheesham": total_sheesham,
             "type": "cabinet_wardrobe"
         }
 
@@ -903,6 +918,74 @@ ADDRESS_WORDS = [
 ]
 ADDRESS_SHORT_WORDS = {"rd", "st", "nr", "opp", "flr", "apt", "bldg"}
 
+MATERIALS_MAP = {
+    "teak": "First-Grade Teak (Sagwan)",
+    "sagwan": "First-Grade Teak (Sagwan)",
+    "sagvan": "First-Grade Teak (Sagwan)",
+    "saagwan": "First-Grade Teak (Sagwan)",
+    "sag": "First-Grade Teak (Sagwan)",
+    "સાગવાન": "First-Grade Teak (Sagwan)",
+    "સાગ": "First-Grade Teak (Sagwan)",
+    "સાંગવાન": "First-Grade Teak (Sagwan)",
+    "सागवान": "First-Grade Teak (Sagwan)",
+    "साग": "First-Grade Teak (Sagwan)",
+    "sheesham": "Solid Indian Rosewood (Sheesham)",
+    "shisham": "Solid Indian Rosewood (Sheesham)",
+    "shesham": "Solid Indian Rosewood (Sheesham)",
+    "sisham": "Solid Indian Rosewood (Sheesham)",
+    "rosewood": "Solid Indian Rosewood (Sheesham)",
+    "સીસમ": "Solid Indian Rosewood (Sheesham)",
+    "શીશમ": "Solid Indian Rosewood (Sheesham)",
+    "शीशम": "Solid Indian Rosewood (Sheesham)",
+    "सीसम": "Solid Indian Rosewood (Sheesham)",
+    "ply": "IS 710 Marine Plywood (BWP)",
+    "plywood": "IS 710 Marine Plywood (BWP)",
+    "plai": "IS 710 Marine Plywood (BWP)",
+    "marine ply": "IS 710 Marine Plywood (BWP)",
+    "bwp": "IS 710 Marine Plywood (BWP)",
+    "પ્લાય": "IS 710 Marine Plywood (BWP)",
+    "પ્લાયવુડ": "IS 710 Marine Plywood (BWP)",
+    "प्लाई": "IS 710 Marine Plywood (BWP)",
+    "प्लाईवुड": "IS 710 Marine Plywood (BWP)",
+    "laminate": "1mm Anti-Scratch Laminate",
+    "sunmica": "1mm Anti-Scratch Laminate",
+    "sun mica": "1mm Anti-Scratch Laminate",
+    "mica": "1mm Anti-Scratch Laminate",
+    "lemnet": "1mm Anti-Scratch Laminate",
+    "લેમિનેટ": "1mm Anti-Scratch Laminate",
+    "સનમાઇકા": "1mm Anti-Scratch Laminate",
+    "लैमिनेट": "1mm Anti-Scratch Laminate",
+    "सनमाइका": "1mm Anti-Scratch Laminate",
+    "veneer": "Natural Wood Veneer",
+    "vinier": "Natural Wood Veneer",
+    "વિનિયર": "Natural Wood Veneer",
+    "विनीयर": "Natural Wood Veneer",
+    "pu": "Polyurethane (PU) Polish",
+    "pu polish": "Polyurethane (PU) Polish",
+    "deco": "Polyurethane (PU) Polish",
+    "duco": "Polyurethane (PU) Polish",
+    "પોલિશ": "Polyurethane (PU) Polish",
+    "પીયુ": "Polyurethane (PU) Polish",
+    "पॉलिश": "Polyurethane (PU) Polish",
+    "पीयू": "Polyurethane (PU) Polish",
+    "acrylic": "High-Gloss Acrylic Finish",
+    "acrilic": "High-Gloss Acrylic Finish",
+    "એક્રેલિક": "High-Gloss Acrylic Finish",
+    "एक्रेलिक": "High-Gloss Acrylic Finish",
+    "ash": "Solid White Ash",
+    "oak": "White Oak",
+}
+
+NO_TIME_KEYWORDS = [
+    "no time", "don't have time", "dont have time", "not have time", "busy",
+    "cannot visit", "cant visit", "can't visit", "cannot meet", "cant meet", "can't meet",
+    "not free", "not available", "online only", "in chat", "on chat", "over chat", "online estimate",
+    "confirm in chat", "chat confirmation", "send photos", "send pics", "share photos", "share pics", "chat mein batao",
+    "chat ma kaho", "time nathi", "samay nahi", "time nahi",
+    "સમય નથી", "ટાઇમ નથી", "વ્યસ્ત છું", "ચેટમાં કહો", "ચેટ પર", "ચેટમાં જણાવો", "સમય નથી મળતો",
+    "समय नहीं है", "टाइम नहीं है", "व्यस्त हूँ", "विज़िट नहीं हो पाएगी", "चैट पर बताओ", "चैट में बताओ", "ऑनलाइन बताओ"
+]
+
 def has_address_marker(text: str) -> bool:
     text_lower = text.lower()
     words = set(re.findall(r"\b\w+\b", text_lower))
@@ -1248,18 +1331,29 @@ class CarpenterAgent:
                     session.project_type = new_project
                     if not dim_in_current_text:
                         session.dimensions = None  # Reset old dimensions when customer asks for a new item!
+                    mat_in_curr = any(kw in text_lower for kw in MATERIALS_MAP)
+                    if not mat_in_curr:
+                        session.preferred_materials = []  # Reset old materials when customer switches project!
+                    if not any(nt in text_lower for nt in NO_TIME_KEYWORDS):
+                        session.consultation_mode = "in_person"
             else:
                 session.project_type = " & ".join(matched_items)
                 if not dim_in_current_text:
                     session.dimensions = None
 
-        # Dimensions detection (e.g. 10x8, 10x8 ft, 10*20, 10×10, 3 seater, 3 sofa, 6 seater, 7x3)
+        # Dimensions detection (e.g. 10x8, 10x8 ft, 10 ft by 8 ft, 10*20, 10×10, 100 sqft, 3 seater, 3 sofa, 6 seater, 7x3)
         dim_match = re.search(
-            r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?)",
+            r"(\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?)",
+            text_lower
+        )
+        sqft_match = re.search(
+            r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|સ્ક્વેર\s*ફૂટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b",
             text_lower
         )
         if dim_match:
             session.dimensions = dim_match.group(0).strip().replace("×", "x").replace("X", "x")
+        elif sqft_match:
+            session.dimensions = f"{sqft_match.group(1)} sq.ft."
         else:
             sofa_match = re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|સોફા|सोफा|સીટર|सीटर)\b", text_lower)
             chair_match = re.search(r"\b(\d+)\s*[-]?\s*(?:chairs?|khurshi|kursi|कुर्सी|ખુરશી|ખુરશીઓ|कुर्सियां|कुर्सियाँ)\b", text_lower)
@@ -1284,35 +1378,7 @@ class CarpenterAgent:
                 session.dimensions = "Queen Size (approx 6.5ft x 5ft)"
 
         # Materials detection
-        materials_map = {
-            "teak": "First-Grade Teak (Sagwan)",
-            "sagwan": "First-Grade Teak (Sagwan)",
-            "sag": "First-Grade Teak (Sagwan)",
-            "સાગવાન": "First-Grade Teak (Sagwan)",
-            "સાગ": "First-Grade Teak (Sagwan)",
-            "सागवान": "First-Grade Teak (Sagwan)",
-            "sheesham": "Solid Indian Rosewood (Sheesham)",
-            "shisham": "Solid Indian Rosewood (Sheesham)",
-            "rosewood": "Solid Indian Rosewood (Sheesham)",
-            "સીસમ": "Solid Indian Rosewood (Sheesham)",
-            "શીશમ": "Solid Indian Rosewood (Sheesham)",
-            "शीशम": "Solid Indian Rosewood (Sheesham)",
-            "ply": "IS 710 Marine Plywood (BWP)",
-            "plywood": "IS 710 Marine Plywood (BWP)",
-            "પ્લાય": "IS 710 Marine Plywood (BWP)",
-            "प्लाई": "IS 710 Marine Plywood (BWP)",
-            "laminate": "1mm Anti-Scratch Laminate",
-            "લેમિનેટ": "1mm Anti-Scratch Laminate",
-            "लैमिनेट": "1mm Anti-Scratch Laminate",
-            "veneer": "Natural Wood Veneer",
-            "વિનિયર": "Natural Wood Veneer",
-            "pu": "Polyurethane (PU) Polish",
-            "acrylic": "High-Gloss Acrylic Finish",
-            "એક્રેલિક": "High-Gloss Acrylic Finish",
-            "ash": "Solid White Ash",
-            "oak": "White Oak",
-        }
-        for kw, mat_name in materials_map.items():
+        for kw, mat_name in MATERIALS_MAP.items():
             if kw in text_lower and mat_name not in session.preferred_materials:
                 session.preferred_materials.append(mat_name)
 
@@ -1358,16 +1424,7 @@ class CarpenterAgent:
                     pass
 
         # No time / Cannot visit / Prefers chat confirmation detection
-        no_time_keywords = [
-            "no time", "don't have time", "dont have time", "not have time", "busy",
-            "cannot visit", "cant visit", "can't visit", "cannot meet", "cant meet", "can't meet",
-            "not free", "not available", "online only", "in chat", "on chat", "over chat",
-            "send photos", "send pics", "share photos", "share pics", "chat mein batao",
-            "chat ma kaho", "time nathi", "samay nahi", "time nahi",
-            "સમય નથી", "ટાઇમ નથી", "વ્યસ્ત છું", "ચેટમાં કહો", "ચેટ પર", "ચેટમાં જણાવો", "સમય નથી મળતો",
-            "समय नहीं है", "टाइम नहीं है", "व्यस्त हूँ", "विज़िट नहीं हो पाएगी", "चैट पर बताओ", "चैट में बताओ", "ऑनलाइन बताओ"
-        ]
-        if any(nt in text_lower for nt in no_time_keywords):
+        if any(nt in text_lower for nt in NO_TIME_KEYWORDS):
             session.consultation_mode = "virtual"
 
         # Check if customer mentions sharing / sending photos
@@ -1440,26 +1497,34 @@ class CarpenterAgent:
 
         # Address / Location detection
         has_slot_time = bool(parse_custom_slot_time(user_text, session.language)) or any(w in words for w in ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "weekend", "tomorrow", "morning", "evening", "શનિવાર", "રવિવાર", "શનિવારે", "રવિવારે", "शनिवार", "रविवार"]) or any(t in text_lower for t in ["11:30", "11 am", "4 pm", "10 am", "4:00", "1:00", "1pm", "2 pm", "3 pm", "5 pm", "12:00", "2:00"])
+        is_carpentry_turn = (
+            bool(matched_items)
+            or bool(re.search(
+                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer|sample|samples)\b",
+                text_lower,
+            ))
+            or bool(re.search(r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower))
+            or bool(re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|khidki|window|door)\b", text_lower))
+            or "?" in user_text
+            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "quote", "rate", "bhav", "kitna", "ketla"])
+        )
         has_detected_address = has_address_marker(user_text) or (
             session.appointment_status == "requested"
-            and not has_affirming_phrase
-            and not bool(words.intersection(affirmative_words))
-            and not has_scheduling_word
-            and not has_slot_time
-            and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
-            and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
-            and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
-            and not any(k in text_lower for k in [
-                "seater", "સીટર", "सीटर", "x", "*", "by", "feet", "inch", "khidki", "khidkhi",
-                "sofa", "table", "wardrobe", "kitchen", "cabinet", "banani", "banvana", "banana"
-            ])
-            and (
-                any(c.isdigit() for c in user_text)
-                or "," in user_text
-                or "-" in user_text
-                or len(words) >= 2
+            and not is_carpentry_turn
+                and not has_affirming_phrase
+                and not bool(words.intersection(affirmative_words))
+                and not has_scheduling_word
+                and not has_slot_time
+                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
+                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
+                and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
+                and (
+                    any(c.isdigit() for c in user_text)
+                    or "," in user_text
+                    or "-" in user_text
+                    or len(words) >= 2
+                )
             )
-        )
         if has_detected_address:
             session.appointment_status = "confirmed"
             session.just_confirmed_booking = True
@@ -1552,26 +1617,33 @@ class CarpenterAgent:
             prev_agent_offered_visit or session.appointment_status == "requested"
         )
         has_time_slot = bool(parse_custom_slot_time(user_text, lang)) or any(w in words for w in ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "weekend", "tomorrow", "morning", "evening", "શનિવાર", "રવિવાર", "શનિવારે", "રવિવારે", "शनिवार", "रविवार"]) or any(t in text_lower for t in ["11:30", "11 am", "4 pm", "10 am", "4:00", "1:00", "1pm", "2 pm", "3 pm", "5 pm", "12:00", "2:00"])
+        is_carpentry_turn = (
+            bool(re.search(
+                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer|sample|samples)\b",
+                text_lower,
+            ))
+            or bool(re.search(r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower))
+            or bool(re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|khidki|window|door)\b", text_lower))
+            or "?" in user_text
+            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "quote", "rate", "bhav", "kitna", "ketla"])
+        )
         has_address = has_address_marker(user_text) or (
             session.appointment_status == "requested"
-            and not has_affirming_phrase
-            and not bool(words.intersection(affirmative_words))
-            and not user_is_scheduling
-            and not has_time_slot
-            and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
-            and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
-            and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
-            and not any(k in text_lower for k in [
-                "seater", "સીટર", "सीटर", "x", "*", "by", "feet", "inch", "khidki", "khidkhi",
-                "sofa", "table", "wardrobe", "kitchen", "cabinet", "banani", "banvana", "banana"
-            ])
-            and (
-                any(c.isdigit() for c in user_text)
-                or "," in user_text
-                or "-" in user_text
-                or len(words) >= 2
+            and not is_carpentry_turn
+                and not has_affirming_phrase
+                and not bool(words.intersection(affirmative_words))
+                and not user_is_scheduling
+                and not has_time_slot
+                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
+                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
+                and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
+                and (
+                    any(c.isdigit() for c in user_text)
+                    or "," in user_text
+                    or "-" in user_text
+                    or len(words) >= 2
+                )
             )
-        )
 
         # 1. Post-Booking Confirmation Courtesy (only when customer is closing after confirmation)
         is_courtesy_close = (
@@ -1659,17 +1731,15 @@ class CarpenterAgent:
                 f"If you have any specific color or finish preferences, feel free to share them anytime! 🙏"
             )
 
-        # 1c. Customer has no time to visit / is busy / prefers chat confirmation
-        is_no_time = getattr(session, "consultation_mode", "in_person") == "virtual" or any(
-            nt in text_lower for nt in [
-                "no time", "don't have time", "dont have time", "not have time", "busy",
-                "cannot visit", "cant visit", "can't visit", "cannot meet", "cant meet", "can't meet",
-                "not free", "not available", "in chat", "on chat", "over chat", "online estimate",
-                "confirm in chat", "chat confirmation", "time nathi", "samay nahi", "time nahi",
-                "સમય નથી", "ટાઇમ નથી", "વ્યસ્ત છું", "ચેટમાં કહો", "ચેટ પર", "ચેટમાં જણાવો", "સમય નથી મળતો",
-                "समय नहीं है", "टाइम नहीं है", "व्यस्त हूँ", "विज़िट नहीं हो पाएगी", "चैट पर बताओ", "चैट में बताओ", "ऑनलाइन बताओ"
-            ]
+        # 1c. Customer explicitly says no time to visit / is busy / prefers chat confirmation in current turn
+        has_no_time_intent = any(nt in text_lower for nt in NO_TIME_KEYWORDS)
+        has_dim_or_specs = bool(session.dimensions) or bool(
+            re.search(r"(\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower)
+            or re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|સીટર|सीटर|chairs?|doors?|windows?)\b", text_lower)
+            or re.search(r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b", text_lower)
+            or any(w in text_lower for w in ["seater", "king size", "queen size", "feet", "inch", "l-shape", "l shape"])
         )
+        is_no_time = has_no_time_intent and not has_dim_or_specs and not has_sent_photos
         if is_no_time:
             session.consultation_mode = "virtual"
             p_name = session.project_type or "custom furniture"
@@ -2013,8 +2083,13 @@ class CarpenterAgent:
                 f"Our master carpenter team will bring laser measurement tools and physical wood/PU finish swatches{project_context}! 📐🪵"
             )
 
-        # 3b. Follow-up reminder if appointment already requested but address pending
-        if session.appointment_status == "requested" and not has_address:
+        # Check if customer has a new carpentry inquiry (even after appointment requested or confirmed)
+        has_carpentry_inquiry = bool(re.search(r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|ply|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish)\b", text_lower)) or any(
+            q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "quote", "quotation", "બજેટ", "ખર્ચ", "ભાવ", "કિંમત", "बजट", "खर्च", "ભાવ"]
+        ) or is_cannot_send_photo(text_lower)
+
+        # 3b. Follow-up reminder if appointment already requested but address pending (and not asking about new carpentry items)
+        if session.appointment_status == "requested" and not has_address and not has_carpentry_inquiry:
             c_slot_req = parse_custom_slot_time(user_text, lang)
             if c_slot_req:
                 session.appointment_slot = c_slot_req
@@ -2033,11 +2108,6 @@ class CarpenterAgent:
                 f"Understood! We have noted *{slot_name}* for your site visit. 📅✨\n\n"
                 f"Please share your complete address (Flat/House No., Society/Apartment name) and nearest landmark so our team can arrive on time! 📍"
             )
-
-        # Check if customer has a new carpentry inquiry (even after appointment confirmation)
-        has_carpentry_inquiry = bool(re.search(r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|ply|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish)\b", text_lower)) or any(
-            q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "quote", "quotation", "બજેટ", "ખર્ચ", "ભાવ", "કિંમત", "बजट", "खर्च", "ભાવ"]
-        ) or is_cannot_send_photo(text_lower)
 
         # 3c. Reassurance if appointment already confirmed (ONLY when not asking about new carpentry items)
         if session.appointment_status == "confirmed" and not has_carpentry_inquiry:
@@ -2346,6 +2416,50 @@ class CarpenterAgent:
             dim_str = session.dimensions or f"{int(quote.get('sqft', 80))} sq.ft."
 
             if quote.get("type") == "cabinet_wardrobe":
+                is_teak = any("teak" in m.lower() or "sagwan" in m.lower() for m in session.preferred_materials) or any(k in text_lower for k in ["teak", "sagwan", "sag", "સાગ", "સાંગવાન", "सागवान"])
+                is_sheesham = any("sheesham" in m.lower() or "rosewood" in m.lower() for m in session.preferred_materials) or any(k in text_lower for k in ["sheesham", "shisham", "rosewood", "સીસમ", "શીશમ", "शीशम"])
+                is_virt = getattr(session, "consultation_mode", "in_person") == "virtual"
+
+                if session.appointment_status == "confirmed":
+                    closing_en = f"*(Since your home visit is already confirmed for *{session.appointment_slot}*, our master artisan team will also inspect this space and bring physical finish samples with us! 📐🪵)*"
+                    closing_hi = f"*(नोट: चूंकि आपकी विज़िट पहले से ही *{session.appointment_slot}* के लिए तय है, हमारी टीम इसके लिए भी जगह का सटीक नाप और मटेरियल सैंपल साथ ले आएगी! 📐🪵)*"
+                    closing_gu = f"*(નોંધ: તમારી મુલાકાત *{session.appointment_slot}* માટે પહેલેથી જ નક્કી છે, એટલે અમારી ટીમ આના માટે પણ જગ્યાનું માપ અને મટિરિયલ સેમ્પલ્સ સાથે લાવશે! 📐🪵)*"
+                elif is_virt:
+                    closing_en = "Since you prefer finalizing directly in chat, would you like to confirm this order right here? You can also share 2–3 room photos whenever convenient so our artisan team can verify skirting and switchboard clearances! 📸🪵"
+                    closing_hi = "चूंकि आप चैट पर ही फाइनल करना चाहते हैं, क्या हम इस कोटेशन पर आगे बढ़ें? जब भी सुविधा हो, कमरे की 2-3 फोटो भी भेज सकते हैं ताकि हम स्कर्टिंग व स्विचबोर्ड क्लीयरेंस देख लें! 📸🪵"
+                    closing_gu = "તમે ચેટમાં જ ફાઇનલ કરવા માંગતા હોવાથી, શું આપણે આ ક્વોટેશન સાથે આગળ વધીએ? અનુકૂળતા મુજબ તમે રૂમના 2-3 ફોટા પણ મોકલી શકો છો જેથી સ્કીર્ટિંગ અને સ્વિચબોર્ડ ચેક થઈ જાય! 📸🪵"
+                else:
+                    closing_en = "Shall we arrange a quick measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so we can check wall levels and show you finish swatches? 📐🪵"
+                    closing_hi = "दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट रख लें? 📐🪵"
+                    closing_gu = "દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
+
+                if is_teak:
+                    tot_t = quote.get("total_teak", int(round(quote['sqft'] * 2400)))
+                    rate_t = quote.get("rate_teak", 2400)
+                    if lang == "gu":
+                        return (
+                            f"માપ અને મટિરિયલની પસંદગી મળી ગઈ, {name_title}! {dim_str} એટલે આશરે {int(quote['sqft'])} ચોરસ ફૂટ *સોલિડ સાગવાન (Teak Wood)* માં. 🪵\n\n"
+                            f"• *સોલિડ સાગવાન (મજબૂત ચૂલ-સાંધા જોઈન્ટ્સ અને 4-કોટ PU પોલિશ)*: *₹{tot_t:,} નેટ* (આશરે ₹{rate_t}/ચોરસ ફૂટ)\n"
+                            f"• *(અથવા 18mm IS 710 મરીન પ્લાય અને 1mm લેમિનેટમાં: ₹{quote['total_lam']:,} નેટ / આશરે ₹{quote['rate_lam']}/ચોરસ ફૂટ)*\n\n"
+                            f"આમાં 100% સીઝન્ડ સાગ, હેટીચ જર્મન ફિટિંગ્સ, કારીગરી, ટ્રાન્સપોર્ટ અને સાઇટ ફિટિંગ બધું જ આવી ગયું, કોઈ વધારાનો ખર્ચ નથી. વર્કશોપમાં {quote['timeline']} લાગે છે.\n\n"
+                            f"{closing_gu}"
+                        )
+                    elif lang == "hi":
+                        return (
+                            f"नाप और मटेरियल की पसंद मिल गई, {name_title}! {dim_str} यानी लगभग {int(quote['sqft'])} स्क्वायर फीट *सॉलिड सागवान (Teak Wood)* में। 🪵\n\n"
+                            f"• *सॉलिड सागवान (मजबूत चूल जोड़ और 4-कोट PU पॉलिश सहित)*: *₹{tot_t:,} नेट* (लगभग ₹{rate_t}/स्क्वायर फीट)\n"
+                            f"• *(अथवा 18mm IS 710 मरीन प्लाई व 1mm लैमिनेट में: ₹{quote['total_lam']:,} नेट / लगभग ₹{quote['rate_lam']}/स्क्वायर फीट)*\n\n"
+                            f"इसमें पूरा सीजन्ड सागवान, जर्मन सॉफ्ट-क्लोज़ फिटिंग्स, कुशल कारीगरी, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है, अलग से कोई खर्च नहीं लगेगा। वर्कशॉप में {quote['timeline']} लगते हैं।\n\n"
+                            f"{closing_hi}"
+                        )
+                    return (
+                        f"Got your measurements and material preference, {name_title}! {dim_str} comes to around {int(quote['sqft'])} sq.ft in *Solid Teak (CP/Burma Sagwan)*. 🪵\n\n"
+                        f"• *Solid Teak Wood (with 4-coat PU polish & mortise joinery)*: *₹{tot_t:,} net* (around ₹{rate_t}/sq.ft)\n"
+                        f"• *(Or in 18mm IS 710 Marine Ply with 1mm Laminate: ₹{quote['total_lam']:,} net / around ₹{quote['rate_lam']}/sq.ft)*\n\n"
+                        f"This is turn-key all-inclusive of seasoned hardwood timber, German soft-close fittings, skilled craftsmanship, transport, and complete fitting with zero hidden charges. Workshop completion takes about {quote['timeline']}.\n\n"
+                        f"{closing_en}"
+                    )
+
                 if lang == "gu":
                     return (
                         f"માપ મળી ગયું {name_title}! {dim_str} એટલે આશરે {int(quote['sqft'])} ચોરસ ફૂટ.\n\n"
@@ -2353,7 +2467,7 @@ class CarpenterAgent:
                         f"- 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં કુલ ખર્ચ આશરે *₹{quote['total_lam']:,}* થશે (આશરે ₹{quote['rate_lam']}/ચોરસ ફૂટ).\n"
                         f"- પ્રીમિયમ 4-કોટ PU પોલિશમાં આશરે *₹{quote['total_pu']:,}* થશે (આશરે ₹{quote['rate_pu']}/ચોરસ ફૂટ).\n\n"
                         f"આમાં મટિરિયલ, મજૂરી, ટ્રાન્સપોર્ટ અને સાઇટ ફિટિંગ બધું જ આવી ગયું, કોઈ વધારાનો ખર્ચ નથી. વર્કશોપમાં {quote['timeline']} લાગે છે.\n\n"
-                        f"દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
+                        f"{closing_gu}"
                     )
                 elif lang == "hi":
                     return (
@@ -2362,7 +2476,7 @@ class CarpenterAgent:
                         f"- 1mm एंटी-स्क्रैच लैमिनेट में कुल खर्च लगभग *₹{quote['total_lam']:,}* आएगा (लगभग ₹{quote['rate_lam']}/स्क्वायर फीट)।\n"
                         f"- प्रीमियम 4-कोट PU पॉलिश में लगभग *₹{quote['total_pu']:,}* बैठेगा (लगभग ₹{quote['rate_pu']}/स्क्वायर फीट)।\n\n"
                         f"इसमें पूरा मटेरियल, फिटिंग्स, कुशल लेबर, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है, अलग से कोई खर्च नहीं लगेगा। वर्कशॉप में {quote['timeline']} लगते हैं।\n\n"
-                        f"दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट रख लें? 📐🪵"
+                        f"{closing_hi}"
                     )
                 return (
                     f"Got your measurements, {name_title}! {dim_str} comes to around {int(quote['sqft'])} sq.ft.\n\n"
@@ -2370,7 +2484,7 @@ class CarpenterAgent:
                     f"- In 1mm anti-scratch laminate, total cost comes to around *₹{quote['total_lam']:,}* net (around ₹{quote['rate_lam']}/sq.ft).\n"
                     f"- In premium 4-coat PU polish, it comes to around *₹{quote['total_pu']:,}* net (around ₹{quote['rate_pu']}/sq.ft).\n\n"
                     f"This is turn-key all-inclusive of raw materials, German hardware, workshop carpentry, transport, and complete site fitting with zero hidden charges. Workshop completion takes about {quote['timeline']}.\n\n"
-                    f"Shall we arrange a quick measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so we can check wall levels and show you finish swatches? 📐🪵"
+                    f"{closing_en}"
                 )
             else:
                 price_est, timeline_est = get_price_and_timeline_estimate(session.project_type, session.dimensions, lang)
