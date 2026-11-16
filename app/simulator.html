@@ -23,7 +23,7 @@
       box-sizing: border-box;
       margin: 0;
       padding: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
     }
 
     body {
@@ -52,7 +52,7 @@
     }
 
     .brand-icon {
-      font-size: 26px;
+      font-size: 24px;
       background: rgba(37, 211, 102, 0.15);
       border: 1px solid #25d366;
       width: 44px;
@@ -60,44 +60,46 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      border-radius: 10px;
+      border-radius: 12px;
     }
 
     .brand h1 {
-      font-size: 18px;
-      color: #f8fafc;
+      font-size: 17px;
       font-weight: 700;
+      color: #f8fafc;
     }
 
     .brand p {
-      font-size: 12px;
+      font-size: 11.5px;
       color: #94a3b8;
     }
 
     .top-actions {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      flex-wrap: wrap;
     }
 
     .nav-btn {
       background: #1e293b;
-      color: #f1f5f9;
-      border: 1px solid #475569;
-      padding: 8px 14px;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      padding: 7px 13px;
       border-radius: 8px;
-      font-size: 13px;
+      font-size: 12px;
+      text-decoration: none;
       font-weight: 600;
       cursor: pointer;
-      text-decoration: none;
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      transition: all 0.2s;
+      transition: all 0.15s;
     }
 
     .nav-btn:hover {
       background: #334155;
+      color: #f8fafc;
       border-color: #64748b;
     }
 
@@ -114,15 +116,15 @@
     main {
       flex: 1;
       display: grid;
-      grid-template-columns: 430px 1fr;
-      gap: 24px;
-      padding: 24px;
-      max-width: 1440px;
+      grid-template-columns: 420px 1fr;
+      gap: 20px;
+      padding: 20px 24px;
+      max-width: 1560px;
       margin: 0 auto;
       width: 100%;
     }
 
-    @media (max-width: 980px) {
+    @media (max-width: 1060px) {
       main {
         grid-template-columns: 1fr;
       }
@@ -136,7 +138,7 @@
       box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.7), 0 0 0 2px #374151;
       display: flex;
       flex-direction: column;
-      height: 740px;
+      height: 770px;
       max-width: 420px;
       margin: 0 auto;
       width: 100%;
@@ -183,7 +185,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 22px;
+      font-size: 20px;
       border: 2px solid #25d366;
     }
 
@@ -224,48 +226,50 @@
 
     .date-divider {
       align-self: center;
-      background: rgba(255, 255, 255, 0.85);
+      background: rgba(225, 232, 237, 0.9);
       color: #54656f;
       font-size: 11px;
       font-weight: 600;
       padding: 4px 12px;
-      border-radius: 8px;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.1);
-      margin: 4px 0;
+      border-radius: 6px;
+      box-shadow: 0 1px 0.5px rgba(11,20,26,.13);
+      margin: 4px 0 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
     }
 
     .bubble {
-      max-width: 82%;
-      padding: 8px 12px;
-      border-radius: 12px;
+      max-width: 86%;
+      padding: 9px 12px 6px;
+      border-radius: 8px;
       font-size: 13.5px;
       line-height: 1.45;
       position: relative;
-      word-break: break-word;
-      box-shadow: 0 1px 1px rgba(0,0,0,0.12);
+      box-shadow: 0 1px 0.5px rgba(11,20,26,.13);
+      word-wrap: break-word;
     }
 
     .bubble.customer {
       align-self: flex-end;
       background: var(--wa-bubble-out);
       color: var(--wa-text);
-      border-bottom-right-radius: 3px;
+      border-top-right-radius: 0;
     }
 
     .bubble.carpenter {
       align-self: flex-start;
       background: var(--wa-bubble-in);
       color: var(--wa-text);
-      border-bottom-left-radius: 3px;
+      border-top-left-radius: 0;
     }
 
     .bubble-meta {
+      font-size: 10.5px;
+      color: var(--wa-subtext);
       display: flex;
       align-items: center;
       justify-content: flex-end;
       gap: 4px;
-      font-size: 10px;
-      color: var(--wa-subtext);
       margin-top: 4px;
     }
 
@@ -276,27 +280,26 @@
 
     .typing-indicator {
       display: none;
-      align-self: flex-start;
-      background: white;
-      padding: 7px 14px;
-      border-radius: 18px;
-      font-size: 12px;
-      color: #54656f;
-      gap: 6px;
       align-items: center;
-      margin: 6px 14px;
-      width: fit-content;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.15);
-      border: 1px solid #e2e8f0;
+      gap: 6px;
+      padding: 8px 14px;
+      background: rgba(255, 255, 255, 0.95);
+      border-radius: 16px;
+      align-self: flex-start;
+      margin: 4px 14px;
+      box-shadow: 0 1px 1px rgba(0,0,0,0.1);
+      font-size: 11.5px;
+      color: var(--wa-subtext);
     }
 
-    .dot {
-      width: 7px;
-      height: 7px;
-      background: #00a884;
+    .typing-indicator .dot {
+      width: 5px;
+      height: 5px;
+      background: #8696a0;
       border-radius: 50%;
       animation: pulse 1.2s infinite ease-in-out;
     }
+
     .dot:nth-child(2) { animation-delay: 0.2s; }
     .dot:nth-child(3) { animation-delay: 0.4s; }
 
@@ -319,7 +322,7 @@
       flex: 1;
       background: white;
       border: 1px solid #cbd5e1;
-      padding: 10px 14px;
+      padding: 9px 14px;
       border-radius: 20px;
       font-size: 13.5px;
       outline: none;
@@ -330,8 +333,8 @@
     }
 
     .btn-send {
-      width: 40px;
-      height: 40px;
+      width: 38px;
+      height: 38px;
       background: var(--wa-teal);
       color: white;
       border: none;
@@ -340,7 +343,7 @@
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      font-size: 16px;
+      font-size: 15px;
       transition: background 0.2s;
     }
 
@@ -348,22 +351,36 @@
       background: #075e54;
     }
 
+    .btn-mic {
+      background: transparent;
+      border: none;
+      color: #64748b;
+      cursor: pointer;
+      font-size: 18px;
+      padding: 4px;
+      transition: color 0.15s;
+    }
+
+    .btn-mic:hover {
+      color: #075e54;
+    }
+
     /* Right side tooling panel */
     .tools-panel {
       display: flex;
       flex-direction: column;
-      gap: 18px;
+      gap: 16px;
     }
 
     .card {
       background: #1e293b;
       border: 1px solid #334155;
-      border-radius: 14px;
-      padding: 18px;
+      border-radius: 12px;
+      padding: 16px;
     }
 
     .card-title {
-      font-size: 15px;
+      font-size: 14.5px;
       font-weight: 700;
       color: #f1f5f9;
       display: flex;
@@ -376,25 +393,102 @@
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
-      margin-bottom: 12px;
     }
 
     .persona-pill {
       background: #0f172a;
-      border: 1px solid #475569;
+      border: 1px solid #334155;
+      color: #cbd5e1;
       padding: 6px 12px;
       border-radius: 20px;
       font-size: 12px;
       cursor: pointer;
-      color: #cbd5e1;
       transition: all 0.15s;
     }
 
-    .persona-pill.active {
+    .persona-pill:hover, .persona-pill.active {
       background: #25d366;
       color: #064e3b;
-      font-weight: 700;
       border-color: #25d366;
+      font-weight: 700;
+    }
+
+    /* Live AI State & Debug Inspector */
+    .debug-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .debug-stat-box {
+      background: #090e1a;
+      border: 1px solid #283548;
+      border-radius: 8px;
+      padding: 9px 12px;
+    }
+
+    .debug-stat-box .label {
+      font-size: 10.5px;
+      color: #94a3b8;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+
+    .debug-stat-box .val {
+      font-size: 12.5px;
+      color: #f8fafc;
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    .badge-stage {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #0284c7;
+      color: #e0f2fe;
+    }
+
+    .badge-lang {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #4338ca;
+      color: #e0e7ff;
+    }
+
+    /* Scenarios Tabs & Grid */
+    .scenario-tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid #334155;
+      padding-bottom: 8px;
+      overflow-x: auto;
+    }
+
+    .sc-tab {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .sc-tab.active, .sc-tab:hover {
+      background: #334155;
+      color: #38bdf8;
     }
 
     .scenario-grid {
@@ -413,15 +507,15 @@
       background: #0f172a;
       border: 1px solid #334155;
       color: #e2e8f0;
-      padding: 10px 12px;
-      border-radius: 10px;
-      font-size: 12px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      font-size: 11.5px;
       text-align: left;
       cursor: pointer;
-      transition: all 0.2s;
+      transition: all 0.15s;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
     }
 
     .scenario-btn:hover {
@@ -432,7 +526,12 @@
 
     .scenario-btn strong {
       color: #38bdf8;
-      font-size: 12px;
+      font-size: 11.5px;
+    }
+
+    .scenario-btn span {
+      color: #94a3b8;
+      font-size: 10.5px;
     }
 
     .meta-tools-row {
@@ -451,21 +550,31 @@
       font-size: 12px;
       cursor: pointer;
       font-weight: 600;
+      transition: all 0.15s;
     }
 
     .tool-btn:hover {
       background: #475569;
     }
 
+    .tool-btn.danger {
+      background: #7f1d1d;
+      border-color: #991b1b;
+      color: #fecaca;
+    }
+    .tool-btn.danger:hover {
+      background: #991b1b;
+    }
+
     .payload-viewer {
       background: #090d16;
       border: 1px solid #1e293b;
       border-radius: 8px;
-      padding: 12px;
+      padding: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 11.5px;
+      font-size: 11px;
       color: #38bdf8;
-      max-height: 220px;
+      max-height: 180px;
       overflow: auto;
       white-space: pre-wrap;
     }
@@ -489,7 +598,6 @@
       border: 1px solid #f59e0b;
     }
 
-    /* "Send to WhatsApp" button that appears inside AI reply bubbles */
     .wa-send-btn {
       display: inline-flex;
       align-items: center;
@@ -509,6 +617,32 @@
     .wa-send-btn:hover {
       background: #22c55e;
     }
+
+    /* Voice Note Bubble simulation */
+    .vn-container {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 0;
+    }
+    .vn-play {
+      width: 32px;
+      height: 32px;
+      background: #25d366;
+      color: #064e3b;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      font-weight: bold;
+    }
+    .vn-wave {
+      flex: 1;
+      height: 14px;
+      background: repeating-linear-gradient(90deg, #64748b, #64748b 2px, transparent 2px, transparent 4px);
+      border-radius: 2px;
+    }
   </style>
 </head>
 <body>
@@ -522,10 +656,11 @@
       </div>
     </div>
     <div class="top-actions">
-      <span id="service-status" class="status-tag ok">Connecting...</span>
-      <a href="/whatsapp" target="_blank" class="nav-btn primary" style="background:#25d366;color:#064e3b;border:none;">💬 Open WhatsApp Web ↗</a>
+      <span id="service-status" class="status-tag ok">🟢 Online • gemini-3.8-flash</span>
+      <button class="nav-btn" onclick="clearConversation()">🧹 Reset Session</button>
       <button class="nav-btn" onclick="testDeduplication()">🔁 Test Deduplication</button>
-      <a href="/carpenter" class="nav-btn">🪚 Open Workshop Dashboard →</a>
+      <a href="/carpenter" class="nav-btn">🪚 Workshop Dashboard →</a>
+      <a href="http://localhost:3000" target="_blank" class="nav-btn primary">📲 Real WhatsApp QR</a>
     </div>
   </header>
 
@@ -538,8 +673,9 @@
           <div class="wa-avatar">🪚</div>
           <div class="wa-user-info">
             <h2>Rajesh Sharma <span class="badge-verified">✓ Master</span></h2>
-            <p>Heritage Woodworks • Online</p>
+            <p id="carpenter-presence">Heritage Woodworks • Online</p>
           </div>
+          <button style="background:transparent;border:none;color:white;cursor:pointer;font-size:16px;" title="Reset chat" onclick="clearConversation()">🔄</button>
         </div>
 
         <div class="chat-messages" id="chat-messages">
@@ -547,7 +683,7 @@
           <div class="bubble carpenter">
             Namaste! 🙏 I am *Rajesh Sharma*, Master Carpenter at *Heritage Woodworks*.
             <br><br>
-            We handcraft bespoke wardrobes, modular kitchens, wooden doors, and solid Teak & Sheesham dining tables.
+            We handcraft bespoke wardrobes, modular kitchens, solid Teak & Sheesham furniture, and architectural woodwork.
             <br><br>
             What project are you planning for your home? 🪵✨
             <div class="bubble-meta">
@@ -563,115 +699,199 @@
           <div class="dot"></div>
         </div>
 
+        <!-- Quick Attachment / Voice Bar -->
+        <div style="background:#e9ecef; padding: 4px 10px; display:flex; gap:8px; align-items:center; border-top:1px solid #dee2e6;">
+          <span style="font-size: 11px; color: #64748b; font-weight:600;">Simulate Media:</span>
+          <button class="tool-btn" style="padding: 3px 8px; font-size: 11px;" onclick="simulateVoiceNote()">🎙️ Voice Note</button>
+          <button class="tool-btn" style="padding: 3px 8px; font-size: 11px;" onclick="simulateRoomPhoto()">📸 Room Photos</button>
+        </div>
+
         <div class="wa-input-bar">
-          <input type="text" id="user-input" placeholder="Type a WhatsApp message..." onkeydown="if(event.key==='Enter') sendMessage()">
+          <input type="text" id="user-input" placeholder="Type a message or select a scenario..." onkeydown="if(event.key==='Enter') sendMessage()">
           <button class="btn-send" onclick="sendMessage()">➤</button>
         </div>
       </div>
     </div>
 
-    <!-- Right: Simulation Controls & Webhook Inspector -->
+    <!-- Right: Simulation Controls & Intelligence Inspector -->
     <div class="tools-panel">
-      <!-- Customer Profiles -->
+      <!-- Live Agent Intelligence & Debug Inspector (Section 3.2) -->
+      <div class="card" style="border: 1px solid #0284c7; background: #0c1a30;">
+        <div class="card-title" style="margin-bottom: 6px;">
+          <span style="display:flex; align-items:center; gap:8px;">
+            <span>🧠</span>
+            <span>Live AI State & Debug Inspector</span>
+          </span>
+          <span id="inspect-latency" style="font-size: 11px; color: #38bdf8; font-family: ui-monospace, monospace;">Engine: Ready • 0ms</span>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom: 10px; flex-wrap:wrap;">
+          <span style="font-size: 11px; color:#94a3b8;">Stage:</span>
+          <span id="inspect-stage" class="badge-stage">NEW_ENQUIRY</span>
+          <span style="font-size: 11px; color:#94a3b8; margin-left: 8px;">Language:</span>
+          <span id="inspect-lang" class="badge-lang">English (en)</span>
+          <span style="font-size: 11px; color:#94a3b8; margin-left: 8px;">Handover:</span>
+          <span id="inspect-handover" style="font-size: 11px; color: #4ade80; font-weight:700;">🤖 AI Autopilot</span>
+        </div>
+
+        <div class="debug-grid">
+          <div class="debug-stat-box">
+            <div class="label">Project Identified</div>
+            <div class="val" id="inspect-project" style="color: #38bdf8;">None yet</div>
+          </div>
+          <div class="debug-stat-box">
+            <div class="label">Dimensions / Space</div>
+            <div class="val" id="inspect-dims" style="color: #facc15;">Pending</div>
+          </div>
+          <div class="debug-stat-box">
+            <div class="label">Material Preference</div>
+            <div class="val" id="inspect-mat" style="color: #cbd5e1;">Flexible / Standard</div>
+          </div>
+          <div class="debug-stat-box">
+            <div class="label">Budget Discussion</div>
+            <div class="val" id="inspect-budget" style="color: #a7f3d0;">Not shared</div>
+          </div>
+          <div class="debug-stat-box">
+            <div class="label">Appointment Slot</div>
+            <div class="val" id="inspect-slot" style="color: #f472b6;">Not booked</div>
+          </div>
+          <div class="debug-stat-box">
+            <div class="label">Site Address</div>
+            <div class="val" id="inspect-addr" style="color: #67e8f9;">Not provided</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Customer Personas -->
       <div class="card">
         <div class="card-title">
           <span>👤 Active Customer Persona</span>
           <span style="font-size: 11px; color: #94a3b8;" id="customer-phone-display">+91 98765 43210</span>
         </div>
         <div class="persona-select">
-          <button class="persona-pill active" onclick="switchCustomer('9876543210', 'Priya Sharma (Kitchen)')">Priya (Modular Kitchen)</button>
-          <button class="persona-pill" onclick="switchCustomer('9811122233', 'Vikram Malhotra (Dining)')">Vikram (Teak Dining)</button>
-          <button class="persona-pill" onclick="switchCustomer('9844455566', 'Amit Verma (Wardrobe)')">Amit (Fitted Wardrobe)</button>
-          <button class="persona-pill" onclick="switchCustomer('9988776655', 'Sunita Rao (Door & Mandir)')">Sunita (Door & Mandir)</button>
+          <button class="persona-pill active" onclick="switchCustomer('9876543210', 'Priya Sharma (Vastrapur)')">Priya (Kitchen • Vastrapur)</button>
+          <button class="persona-pill" onclick="switchCustomer('9811122233', 'Vikram Malhotra (Navrangpura)')">Vikram (Dining • Navrangpura)</button>
+          <button class="persona-pill" onclick="switchCustomer('9844455566', 'Amit Verma (Bodakdev)')">Amit (Wardrobe • Bodakdev)</button>
+          <button class="persona-pill" onclick="switchCustomer('9988776655', 'Sunita Rao (Satellite)')">Sunita (Door & Mandir • Satellite)</button>
         </div>
       </div>
 
-      <!-- Quick Scenario Starters -->
+      <!-- Scenarios Test Harness (Master Prompt Section 3.2 Full Suite) -->
       <div class="card">
         <div class="card-title">
-          <span>⚡ One-Click Carpentry Inquiries</span>
-          <span style="font-size: 11px; color: #38bdf8;">Click to test specific scenarios</span>
+          <span>⚡ One-Click Master Carpentry Inquiries</span>
+          <span style="font-size: 11px; color: #38bdf8;">16 Realistic Scenarios</span>
         </div>
-        <div class="scenario-grid">
-          <button class="scenario-btn" onclick="sendQuick('I want to make 3 sofa')">
+
+        <div class="scenario-tabs">
+          <button class="sc-tab active" onclick="filterScenarios('all', this)">All Inquiries</button>
+          <button class="sc-tab" onclick="filterScenarios('items', this)">Furniture Types</button>
+          <button class="sc-tab" onclick="filterScenarios('price', this)">Pricing & Budget</button>
+          <button class="sc-tab" onclick="filterScenarios('visit', this)">Visits & Address</button>
+        </div>
+
+        <div class="scenario-grid" id="scenario-grid">
+          <!-- Furniture Types -->
+          <button class="scenario-btn sc-item" onclick="sendQuick('I want to make 3 sofa')">
             <strong>🛋️ 3-Seater Sofa Set</strong>
             <span>"I want to make 3 sofa"</span>
           </button>
-          <button class="scenario-btn" onclick="sendQuick('અમારે 10x10 કેબિનેટ બનાવવી છે')">
+          <button class="scenario-btn sc-item" onclick="sendQuick('અમારે 10x10 કેબિનેટ બનાવવી છે')">
             <strong>📐 ગુજરાતી 10x10 કેબિનેટ</strong>
             <span>"અમારે 10x10 કેબિનેટ બનાવવી છે"</span>
           </button>
-          <button class="scenario-btn" onclick="sendQuick('Modular Kitchen in Vastrapur 10x8 ft')">
+          <button class="scenario-btn sc-item" onclick="sendQuick('Modular Kitchen in Vastrapur 10x8 ft')">
             <strong>🍳 Vastrapur Modular Kitchen</strong>
             <span>10x8 ft, Vastrapur locality</span>
           </button>
-          <button class="scenario-btn" onclick="sendQuick('what your final price')">
-            <strong>💰 Final Net Price</strong>
-            <span>"what your final price" (direct quote)</span>
+          <button class="scenario-btn sc-item" onclick="sendQuick('I want to make 6x8 ft wardrobe in marine ply')">
+            <strong>🚪 6x8 Fitted Wardrobe</strong>
+            <span>6x8 ft wardrobe in marine ply</span>
           </button>
-          <button class="scenario-btn" onclick="sendQuick('3 windows in Nehrunagar')">
-            <strong>🚪 3 Windows in Nehrunagar</strong>
-            <span>3 Teak windows + locality</span>
-          </button>
-          <button class="scenario-btn" onclick="sendQuick('Saturday 11:30 is good')">
-            <strong>📅 Confirm Visit Slot</strong>
-            <span>"Saturday 11:30 is good"</span>
-          </button>
-          <button class="scenario-btn" onclick="sendQuick('gneshplaza B wing, nehrunager,ahmedabad')">
-            <strong>📍 Share Visit Address</strong>
-            <span>"gneshplaza B wing, nehrunager,ahmedabad"</span>
-          </button>
-          <button class="scenario-btn" onclick="sendQuick('Here are the photos of my room space')">
-            <strong>📸 Room Photos (Virtual Quote)</strong>
-            <span>"Here are the photos of my room"</span>
-          </button>
-          <button class="scenario-btn" onclick="sendQuick('I want 4 wooden chairs')">
+          <button class="scenario-btn sc-item" onclick="sendQuick('I want 4 wooden chairs')">
             <strong>🪑 Custom Wooden Chairs</strong>
             <span>"I want 4 wooden chairs"</span>
           </button>
-          <button class="scenario-btn" onclick="sendQuick('pic cannot upload properly')">
+          <button class="scenario-btn sc-item" onclick="sendQuick('i want 2 beds king size')">
+            <strong>🛏️ King Size Storage Beds</strong>
+            <span>"i want 2 beds king size"</span>
+          </button>
+          <button class="scenario-btn sc-item" onclick="sendQuick('नमस्ते, मुझे 6-सीटर सागवान डाइनिंग टेबल बनवाना है')">
+            <strong>🇮🇳 Hindi Dining Table</strong>
+            <span>"6-सीटर सागवान डाइनिंग टेबल"</span>
+          </button>
+          <button class="scenario-btn sc-item" onclick="sendQuick('Bhai 3 window banani hai rate kya hai?')">
+            <strong>🗣️ Hinglish 3 Teak Windows</strong>
+            <span>"Bhai 3 window banani hai rate kya hai?"</span>
+          </button>
+          <button class="scenario-btn sc-item" onclick="sendQuick('around 100 sqft wall space')">
+            <strong>📏 100 sq.ft Space</strong>
+            <span>"around 100 sqft wall space"</span>
+          </button>
+
+          <!-- Pricing & Budget -->
+          <button class="scenario-btn sc-price" onclick="sendQuick('my budget is 15000')">
+            <strong>💰 Budget Negotiation</strong>
+            <span>"my budget is 15000"</span>
+          </button>
+          <button class="scenario-btn sc-price" onclick="sendQuick('what your final price')">
+            <strong>🏷️ Direct Final Price</strong>
+            <span>"what your final price" (direct quote)</span>
+          </button>
+          <button class="scenario-btn sc-price" onclick="sendQuick('Too expensive, can we do commercial ply?')">
+            <strong>📉 Cheaper Alternative</strong>
+            <span>"Too expensive, can we do commercial ply?"</span>
+          </button>
+
+          <!-- Visits & Address -->
+          <button class="scenario-btn sc-visit" onclick="sendQuick('sunday 1:00 PM')">
+            <strong>📅 Custom Slot (Sunday 1 PM)</strong>
+            <span>"sunday 1:00 PM"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('Saturday 11:30 is good')">
+            <strong>✅ Confirm Visit Slot</strong>
+            <span>"Saturday 11:30 is good"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('gneshplaza B wing, nehrunager,ahmedabad')">
+            <strong>📍 Share Visit Address</strong>
+            <span>"gneshplaza B wing, nehrunager,ahmedabad"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('I have no time for visit, confirm in chat')">
+            <strong>⏳ No Time (Virtual Quote)</strong>
+            <span>"No time for visit, confirm in chat"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('Here are the photos of my room space')">
+            <strong>📸 Room Photos (Virtual Quote)</strong>
+            <span>"Here are the photos of my room space"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('pic cannot upload properly')">
             <strong>❌ Cannot Upload Photos</strong>
             <span>"pic cannot upload properly"</span>
+          </button>
+          <button class="scenario-btn sc-visit" onclick="sendQuick('Need to cancel Saturday appointment')">
+            <strong>🚫 Cancel Appointment</strong>
+            <span>"Need to cancel Saturday appointment"</span>
           </button>
         </div>
       </div>
 
-      <!-- WhatsApp Web Direct Access -->
+      <!-- Real WhatsApp Web Link & Deep-link Generator -->
       <div class="card">
         <div class="card-title">
           <span>💬 WhatsApp Web Direct Access</span>
           <span style="font-size: 11px; color: #25d366;">No Meta API needed</span>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 10px;">
-          <a href="http://localhost:3000" target="_blank" class="nav-btn primary" style="justify-content:center; padding: 12px; font-size: 14px; background:#10b981; color:#ffffff; border:none; text-decoration:none; border-radius:10px; font-weight:700; text-align:center;">
-            📲 Link Real WhatsApp via QR Code (Automatic Replies) ↗
-          </a>
-
-          <a href="/whatsapp" target="_blank" class="nav-btn" style="justify-content:center; padding: 10px; font-size: 13px; background:#1e293b; color:#e2e8f0; border:1px solid #334155; text-decoration:none; border-radius:8px; font-weight:600; text-align:center;">
-            🌐 Open WhatsApp Web (Manual Web Browser) ↗
-          </a>
-
-          <label style="font-size: 11px; color: #94a3b8; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;">
-            Customer WhatsApp Number (with country code)
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+          <label style="font-size: 11px; color: #94a3b8; font-weight: 700; text-transform: uppercase;">
+            Target Customer WhatsApp Number
           </label>
           <div style="display: flex; gap: 8px;">
             <input type="tel" id="my-wa-number" placeholder="e.g. 919876543210"
-                   style="flex:1; background:#0f172a; border:1px solid #475569; color:#f8fafc; padding:10px 14px; border-radius:8px; font-size:13px; outline:none;">
+                   style="flex:1; background:#0f172a; border:1px solid #475569; color:#f8fafc; padding:8px 12px; border-radius:8px; font-size:13px; outline:none;">
+            <button class="tool-btn" style="background:#25d366; color:#064e3b; border:none; font-weight:700;" onclick="openWhatsAppChat()">Open Chat ↗</button>
+            <button class="tool-btn" onclick="copyDeepLink()">📋 Copy Link</button>
           </div>
-          <div id="wa-number-preview" style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: #38bdf8; background: #0b1120; padding: 8px 12px; border-radius: 6px; border: 1px solid #1e293b; word-break: break-all;">
-            Enter a customer number to generate a chat link
-          </div>
-
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button class="tool-btn" style="flex:1; background:#25d366; color:#064e3b; border:none; font-weight:700;" onclick="openWhatsAppChat()">💬 Chat on WhatsApp</button>
-            <button class="tool-btn" onclick="copyDeepLink()">📋 Copy Chat Link</button>
-          </div>
-          <div style="font-size: 12px; color: #94a3b8; line-height: 1.5;">
-            <strong style="color: #38bdf8;">How it works:</strong><br>
-            1. Type the <strong>customer's real WhatsApp number</strong> above (country code + number, no + or spaces).<br>
-            2. Click <strong style="color: #25d366;">Open WhatsApp Web</strong> in your browser and scan the QR code with your phone.<br>
-            3. Click <strong style="color: #25d366;">Chat on WhatsApp</strong> to open that customer's chat.<br>
-            4. Or click <strong style="color: #25d366;">Send to WhatsApp</strong> on any AI reply to open WhatsApp with Rajesh's message already typed.
+          <div id="wa-number-preview" style="font-family: ui-monospace, monospace; font-size: 11.5px; color: #38bdf8; background: #0b1120; padding: 6px 10px; border-radius: 6px; border: 1px solid #1e293b; word-break: break-all;">
+            Enter customer number to generate direct link
           </div>
         </div>
       </div>
@@ -679,12 +899,12 @@
       <!-- Webhook Payload Inspector -->
       <div class="card">
         <div class="card-title">
-          <span>🔍 Payload Inspector</span>
-          <span style="font-size: 11px; color: #94a3b8;">Simulator API</span>
+          <span>🔍 Webhook Payload & Diagnostics</span>
+          <span style="font-size: 11px; color: #94a3b8;">JSON API</span>
         </div>
-        <div class="payload-viewer" id="payload-viewer">// Outbound & Inbound payloads will be captured here in real-time...</div>
+        <div class="payload-viewer" id="payload-viewer">// Outbound and inbound payloads will be captured here in real-time...</div>
         <div class="meta-tools-row">
-          <button class="tool-btn" onclick="clearConversation()">🧹 Clear Chat & Reset Session</button>
+          <button class="tool-btn danger" onclick="clearConversation()">🧹 Reset Session & Clear Chat</button>
           <button class="tool-btn" onclick="copyPayload()">📋 Copy Last Payload</button>
         </div>
       </div>
@@ -694,7 +914,7 @@
   <script>
     let currentCustomer = {
       phone: '9876543210',
-      name: 'Priya Sharma'
+      name: 'Priya Sharma (Vastrapur)'
     };
     let lastPayload = {};
 
@@ -707,7 +927,7 @@
         btn.classList.toggle('active', btn.textContent.includes(name.split(' ')[0]));
       });
 
-      // Load session messages from API
+      // Clear input and reload
       loadCustomerSession();
     }
 
@@ -720,22 +940,15 @@
       return formatted;
     }
 
-    let lastReplyText = "";
-
     function appendMessage(text, sender, metaInfo = "") {
       const container = document.getElementById('chat-messages');
       const bubble = document.createElement('div');
       bubble.className = `bubble ${sender}`;
 
-      if (sender === 'carpenter') {
-        lastReplyText = text;
-      }
-
       const now = new Date();
       const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const ticks = sender === 'customer' ? '<span class="ticks">✓✓</span>' : '';
 
-      // For AI replies, add a one-click "push to WhatsApp Web" button
       const waBtn = (sender === 'carpenter' && text && text !== "")
         ? `<button class="wa-send-btn" onclick='sendReplyToWhatsApp(${JSON.stringify(text)})'>💬 Send to WhatsApp</button>`
         : '';
@@ -752,20 +965,64 @@
       container.scrollTop = container.scrollHeight;
     }
 
-    /**
-     * Push the AI reply into WhatsApp Web with the exact text pre-filled.
-     * Uses the real number typed by the user (recipient), and the message text.
-     */
     function sendReplyToWhatsApp(replyText) {
       const phone = getMyWhatsAppNumber();
       if (!phone) {
-        alert('Please enter the customer\'s WhatsApp number first (country code + number, e.g. 919876543210).');
+        alert('Please enter a WhatsApp number first (e.g. 919876543210).');
         document.getElementById('my-wa-number').focus();
         return;
       }
-      // WhatsApp official click-to-chat: pre-fills the message box
       const encoded = encodeURIComponent(replyText);
       window.open(`https://wa.me/${phone}?text=${encoded}`, '_blank');
+    }
+
+    function updateLiveInspector(session, latencyMs, source) {
+      if (!session) return;
+      
+      // Stage badge
+      const stageEl = document.getElementById('inspect-stage');
+      if (stageEl) {
+        stageEl.textContent = session.lead_status || 'NEW_ENQUIRY';
+      }
+
+      // Language
+      const langEl = document.getElementById('inspect-lang');
+      if (langEl) {
+        const langMap = { 'en': 'English (en)', 'gu': 'ગુજરાતી (gu)', 'hi': 'हिंदी (hi)' };
+        langEl.textContent = langMap[session.language] || session.language || 'English (en)';
+      }
+
+      // Handover
+      const handEl = document.getElementById('inspect-handover');
+      if (handEl) {
+        handEl.textContent = session.human_handover ? '👤 Artisan Handover Active' : '🤖 AI Autopilot';
+        handEl.style.color = session.human_handover ? '#fbbf24' : '#4ade80';
+      }
+
+      // Latency & Engine
+      const latEl = document.getElementById('inspect-latency');
+      if (latEl) {
+        latEl.textContent = `${source || 'engine'} • ${latencyMs || 0}ms`;
+      }
+
+      // Details
+      document.getElementById('inspect-project').textContent = session.project_type || 'None identified';
+      document.getElementById('inspect-dims').textContent = session.dimensions || 'Pending';
+      
+      const mats = session.preferred_materials && session.preferred_materials.length > 0 
+        ? session.preferred_materials.join(', ') 
+        : 'Flexible / Standard';
+      document.getElementById('inspect-mat').textContent = mats;
+
+      const budgetStr = session.customer_budget ? `₹${Number(session.customer_budget).toLocaleString('en-IN')}` : 'Not shared';
+      document.getElementById('inspect-budget').textContent = budgetStr;
+
+      const slotStr = session.appointment_slot 
+        ? `${session.appointment_status === 'confirmed' ? '✓ Confirmed: ' : 'Requested: '} ${session.appointment_slot}`
+        : 'Not booked';
+      document.getElementById('inspect-slot').textContent = slotStr;
+
+      document.getElementById('inspect-addr').textContent = session.site_address || (session.locality || 'Not provided');
     }
 
     async function sendMessage() {
@@ -777,9 +1034,8 @@
       appendMessage(text, 'customer');
 
       const typingIndicator = document.getElementById('typing-indicator');
-      const waStatus = document.querySelector('.wa-user-info p');
-      const origStatus = waStatus ? waStatus.textContent : 'Heritage Woodworks • Online';
-      if (waStatus) waStatus.textContent = 'typing...';
+      const presence = document.getElementById('carpenter-presence');
+      if (presence) presence.textContent = 'Heritage Woodworks • typing...';
       if (typingIndicator) typingIndicator.style.display = 'flex';
       const chatMessages = document.getElementById('chat-messages');
       if (chatMessages) chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -787,7 +1043,6 @@
       const startTime = Date.now();
       const messageId = "sim_" + Date.now();
 
-      // Direct synchronous simulate endpoint
       const simPayload = {
         from: currentCustomer.phone,
         text: text,
@@ -805,55 +1060,64 @@
         });
         const resJson = await resp.json();
 
-        // Natural typing pause (3 to 3.5 seconds) so user sees animated 3-dots typing bubble
+        // Realistic typing pause (1.8s for fast and responsive simulation)
         const elapsed = Date.now() - startTime;
-        const targetDelay = 3200;
+        const targetDelay = 1800;
         if (elapsed < targetDelay) {
           await new Promise(r => setTimeout(r, targetDelay - elapsed));
         }
 
         if (typingIndicator) typingIndicator.style.display = 'none';
-        if (waStatus) waStatus.textContent = origStatus;
+        if (presence) presence.textContent = 'Heritage Woodworks • Online';
 
         if (resJson.ok && resJson.reply) {
           appendMessage(resJson.reply, 'carpenter', `${resJson.latency_ms}ms`);
+          if (resJson.session) {
+            updateLiveInspector(resJson.session, resJson.latency_ms, resJson.source);
+          }
         } else {
           appendMessage("Unable to generate response", 'carpenter');
         }
       } catch (err) {
         if (typingIndicator) typingIndicator.style.display = 'none';
-        if (waStatus) waStatus.textContent = origStatus;
+        if (presence) presence.textContent = 'Heritage Woodworks • Online';
         appendMessage("⚠️ Connection error: " + err.message, 'carpenter');
       }
     }
 
-    async function pollLatestReply() {
-      try {
-        const resp = await fetch(`/api/conversations/${currentCustomer.phone}`);
-        const data = await resp.json();
-        const typingIndicator = document.getElementById('typing-indicator');
+    function simulateVoiceNote() {
+      const vnText = "Voice Note: 10x10 kabaat banvanu che";
+      document.getElementById('user-input').value = vnText;
+      sendMessage();
+    }
 
-        if (data.ok && data.conversation) {
-          const history = data.conversation.history;
-          if (history.length > 0) {
-            const lastTurn = history[history.length - 1];
-            if (lastTurn.role === 'model') {
-              typingIndicator.style.display = 'none';
-              appendMessage(lastTurn.text, 'carpenter', lastTurn.source || 'agent');
-              return;
-            }
-          }
-        }
-        // retry once more if still generating
-        setTimeout(pollLatestReply, 800);
-      } catch (e) {
-        document.getElementById('typing-indicator').style.display = 'none';
-      }
+    function simulateRoomPhoto() {
+      const photoText = "Here are the photos of my room space";
+      document.getElementById('user-input').value = photoText;
+      sendMessage();
     }
 
     function sendQuick(text) {
       document.getElementById('user-input').value = text;
       sendMessage();
+    }
+
+    function filterScenarios(category, tabBtn) {
+      document.querySelectorAll('.sc-tab').forEach(b => b.classList.remove('active'));
+      tabBtn.classList.add('active');
+
+      const buttons = document.querySelectorAll('.scenario-btn');
+      buttons.forEach(btn => {
+        if (category === 'all') {
+          btn.style.display = 'flex';
+        } else if (category === 'items') {
+          btn.style.display = btn.classList.contains('sc-item') ? 'flex' : 'none';
+        } else if (category === 'price') {
+          btn.style.display = btn.classList.contains('sc-price') ? 'flex' : 'none';
+        } else if (category === 'visit') {
+          btn.style.display = btn.classList.contains('sc-visit') ? 'flex' : 'none';
+        }
+      });
     }
 
     async function loadCustomerSession() {
@@ -866,6 +1130,9 @@
           data.conversation.history.forEach(item => {
             appendMessage(item.text, item.role === 'user' ? 'customer' : 'carpenter', item.source || '');
           });
+          if (data.conversation) {
+            updateLiveInspector(data.conversation, 0, 'session_cache');
+          }
         } else {
           appendMessage(
             "Namaste! 🙏 I am *Rajesh Sharma*, Master Carpenter at *Heritage Woodworks*.\n\nWhat piece are you planning to build for your home? 🪵✨",
@@ -886,14 +1153,12 @@
         id: dupId
       };
 
-      // Send 1st
       await fetch('/api/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 
-      // Send 2nd identical ID
       const resp2 = await fetch('/api/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -901,15 +1166,23 @@
       });
       const data2 = await resp2.json();
       if (data2.duplicate) {
-        alert("✅ Deduplication works! Second message with ID '" + dupId + "' was intercepted and prevented double reply.");
+        alert("✅ Deduplication works! Second message with duplicate ID was intercepted and ignored.");
       } else {
-        alert("Response: " + JSON.stringify(data2));
+        alert("Deduplication result: " + JSON.stringify(data2));
       }
     }
 
     async function clearConversation() {
-      if (confirm("Reset all conversations and logs?")) {
+      if (confirm("Reset current conversation and reload clean session?")) {
         await fetch('/api/reset', { method: 'POST' });
+        document.getElementById('inspect-stage').textContent = 'NEW_ENQUIRY';
+        document.getElementById('inspect-project').textContent = 'None yet';
+        document.getElementById('inspect-dims').textContent = 'Pending';
+        document.getElementById('inspect-mat').textContent = 'Flexible / Standard';
+        document.getElementById('inspect-budget').textContent = 'Not shared';
+        document.getElementById('inspect-slot').textContent = 'Not booked';
+        document.getElementById('inspect-addr').textContent = 'Not provided';
+        document.getElementById('payload-viewer').textContent = '// Session cleared.';
         loadCustomerSession();
       }
     }
@@ -922,7 +1195,6 @@
     function getMyWhatsAppNumber() {
       const input = document.getElementById('my-wa-number');
       const raw = (input.value || '').trim();
-      // Normalize: strip +, spaces, dashes, parentheses
       return raw.replace(/[^\d]/g, '');
     }
 
@@ -930,7 +1202,7 @@
       const phone = getMyWhatsAppNumber();
       const preview = document.getElementById('wa-number-preview');
       if (!phone) {
-        preview.textContent = 'Enter a customer number to generate a chat link';
+        preview.textContent = 'Enter a customer number to generate a direct link';
         preview.style.color = '#f59e0b';
         return;
       }
@@ -941,7 +1213,7 @@
     function openWhatsAppChat() {
       const phone = getMyWhatsAppNumber();
       if (!phone) {
-        alert('Please enter the customer\'s real WhatsApp number first (country code + number, e.g. 919876543210).');
+        alert('Please enter a WhatsApp number first (country code + number, e.g. 919876543210).');
         document.getElementById('my-wa-number').focus();
         return;
       }
@@ -951,7 +1223,7 @@
     function copyDeepLink() {
       const phone = getMyWhatsAppNumber();
       if (!phone) {
-        alert('Please enter the customer\'s real WhatsApp number first (country code + number, e.g. 919876543210).');
+        alert('Please enter a WhatsApp number first (country code + number, e.g. 919876543210).');
         document.getElementById('my-wa-number').focus();
         return;
       }
@@ -960,7 +1232,6 @@
       alert(`WhatsApp chat link copied to clipboard!\n${link}`);
     }
 
-    // Live preview + persist the user's WhatsApp number
     document.addEventListener('DOMContentLoaded', () => {
       const input = document.getElementById('my-wa-number');
       const saved = localStorage.getItem('my_wa_number');
@@ -969,7 +1240,6 @@
       }
       input.addEventListener('input', () => {
         updateWaNumberPreview();
-        // Only persist a real looking number (10-15 digits)
         const digits = input.value.replace(/[^\d]/g, '');
         if (digits.length >= 10) {
           localStorage.setItem('my_wa_number', digits);
@@ -978,7 +1248,6 @@
       updateWaNumberPreview();
     });
 
-    // Health check on load
     async function checkHealth() {
       try {
         const resp = await fetch('/health');
