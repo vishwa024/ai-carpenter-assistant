@@ -24,7 +24,7 @@ import urllib.parse
 
 from app.agent import carpenter_agent
 from app.config import config
-from app.crm import crm
+from app.crm import crm, sanitize_phone
 from app.database import db
 from app.pricing import pricing_engine
 from app.state_machine import state_machine
@@ -32,6 +32,12 @@ from app.appointments import appointment_engine
 from app.growth import growth_engine
 from app.flows import FurnitureFlowRegistry
 from app.whatsapp import whatsapp_channel, WHATSAPP_WEB_URL
+from app.materials_knowledge import MATERIALS_KB, explain_material, compare_materials, format_three_tier_message
+from app.security import (
+    hash_password, verify_password, create_admin_session,
+    validate_admin_session, revoke_admin_session,
+    public_api_limiter, simulation_limiter
+)
 
 # Ensure UTF-8 output on Windows consoles to prevent cp1252 charmap encoding errors
 if hasattr(sys.stdout, "reconfigure"):
@@ -170,19 +176,36 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
     server_version = "CarpenterAssistant/1.0"
 
     def _is_admin_authenticated(self, payload: Optional[Dict[str, Any]] = None) -> bool:
-        """Verify admin credentials for sensitive management actions."""
-        expected = config.ADMIN_PASSWORD
+        """Verify admin credentials using session tokens or password verification."""
         auth_header = self.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer ") and auth_header[7:].strip() == expected:
-            return True
-        if self.headers.get("X-Admin-Key") == expected:
-            return True
-        if payload and isinstance(payload, dict):
-            if payload.get("admin_key") == expected or payload.get("password") == expected:
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            if validate_admin_session(token):
                 return True
+            if verify_password(token, getattr(config, "ADMIN_PASSWORD_HASH", "")) or verify_password(token, config.ADMIN_PASSWORD):
+                return True
+
         cookie_header = self.headers.get("Cookie", "")
-        if f"admin_session={expected}" in cookie_header:
+        for part in cookie_header.split(";"):
+            part = part.strip()
+            if part.startswith("admin_token="):
+                tok = part.split("=", 1)[1].strip()
+                if validate_admin_session(tok):
+                    return True
+            if part.startswith("admin_session="):
+                pwd = part.split("=", 1)[1].strip()
+                if verify_password(pwd, getattr(config, "ADMIN_PASSWORD_HASH", "")) or verify_password(pwd, config.ADMIN_PASSWORD):
+                    return True
+
+        admin_key = self.headers.get("X-Admin-Key", "")
+        if admin_key and (verify_password(admin_key, getattr(config, "ADMIN_PASSWORD_HASH", "")) or verify_password(admin_key, config.ADMIN_PASSWORD)):
             return True
+
+        if payload and isinstance(payload, dict):
+            p_val = payload.get("admin_key") or payload.get("password")
+            if p_val and (verify_password(str(p_val), getattr(config, "ADMIN_PASSWORD_HASH", "")) or verify_password(str(p_val), config.ADMIN_PASSWORD)):
+                return True
+
         return False
 
     def _send_json(self, status_code: int, data: Any) -> None:
@@ -380,12 +403,69 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         elif path.startswith("/api/conversations/"):
-            phone = path.split("/api/conversations/")[1].strip()
-            session = carpenter_agent.sessions.get(phone)
+            raw_phone = urllib.parse.unquote(path.split("/api/conversations/")[1].strip())
+            phone = raw_phone.lstrip("+").strip()
+            clean_p = sanitize_phone(phone)
+
+            # 1. Check in-memory session store
+            session = (
+                carpenter_agent.sessions.get(phone)
+                or carpenter_agent.sessions.get(raw_phone)
+                or (carpenter_agent.sessions.get(clean_p) if clean_p else None)
+            )
+
+            # 2. Check SQLite persistent database
+            db_history = crm.get_conversation_history(phone)
+            if not db_history and clean_p:
+                db_history = crm.get_conversation_history(clean_p)
+            if not db_history and raw_phone != phone:
+                db_history = crm.get_conversation_history(raw_phone)
+
             if session:
-                self._send_json(200, {"ok": True, "conversation": session.to_dict()})
+                sess_dict = session.to_dict()
+                if db_history and len(db_history) > len(sess_dict.get("history", [])):
+                    sess_dict["history"] = db_history
+                self._send_json(200, {"ok": True, "conversation": sess_dict})
+            elif db_history:
+                cust = (
+                    crm.get_customer(phone)
+                    or (crm.get_customer(clean_p) if clean_p else None)
+                    or (crm.get_customer(raw_phone) if raw_phone != phone else None)
+                    or {}
+                )
+                conv_data = {
+                    "phone_number": phone,
+                    "customer_name": cust.get("name", "Client"),
+                    "language": cust.get("language", "en"),
+                    "project_type": cust.get("project_type"),
+                    "dimensions": cust.get("dimensions"),
+                    "lead_status": cust.get("lead_status", "NEW_ENQUIRY"),
+                    "human_handover": bool(cust.get("human_handover", 0)),
+                    "locality": cust.get("locality"),
+                    "history": db_history,
+                }
+                self._send_json(200, {"ok": True, "conversation": conv_data})
             else:
-                self._send_json(404, {"ok": False, "error": "Conversation not found"})
+                cust = (
+                    crm.get_customer(phone)
+                    or (crm.get_customer(clean_p) if clean_p else None)
+                    or (crm.get_customer(raw_phone) if raw_phone != phone else None)
+                )
+                if cust:
+                    conv_data = {
+                        "phone_number": phone,
+                        "customer_name": cust.get("name", "Client"),
+                        "language": cust.get("language", "en"),
+                        "project_type": cust.get("project_type"),
+                        "dimensions": cust.get("dimensions"),
+                        "lead_status": cust.get("lead_status", "NEW_ENQUIRY"),
+                        "human_handover": bool(cust.get("human_handover", 0)),
+                        "locality": cust.get("locality"),
+                        "history": [],
+                    }
+                    self._send_json(200, {"ok": True, "conversation": conv_data})
+                else:
+                    self._send_json(404, {"ok": False, "error": "Conversation not found"})
             return
 
         elif path == "/api/logs":
@@ -393,6 +473,39 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "ok": True,
                 "logs": audit_logs.get_recent(),
                 "outbound": whatsapp_channel.get_recent_history(),
+            })
+            return
+
+        elif path == "/api/materials":
+            self._send_json(200, {"ok": True, "materials": MATERIALS_KB})
+            return
+
+        elif path == "/api/growth/marketing/calendar":
+            calendar = growth_engine.get_weekly_content_calendar()
+            self._send_json(200, {"ok": True, "calendar": calendar})
+            return
+
+        elif path == "/api/appointments/schedule":
+            sched = appointment_engine.get_workshop_schedule()
+            self._send_json(200, {"ok": True, "schedule": sched})
+            return
+
+        elif path == "/api/operating_mode":
+            self._send_json(200, {
+                "ok": True,
+                "ai_provider": "gemini" if config.is_gemini_configured else "offline_master_carpenter_engine",
+                "is_gemini_configured": config.is_gemini_configured,
+                "model": config.GEMINI_MODEL,
+                "channel": config.CHANNEL,
+                "workshop_name": config.WORKSHOP_NAME,
+                "carpenter_name": config.CARPENTER_NAME,
+                "tax_settings": {
+                    "gst_enabled": config.GST_ENABLED,
+                    "gst_rate": config.GST_RATE,
+                    "regime": config.TAX_REGIME,
+                },
+                "timezone": config.WORKSHOP_TIMEZONE,
+                "city": config.WORKSHOP_CITY,
             })
             return
 
@@ -416,6 +529,7 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
         """Handle incoming POST requests."""
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
 
         # Read request body
         try:
@@ -426,8 +540,33 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "Invalid body"})
             return
 
+        # 0. Admin Login & Session Generation
+        if path == "/api/admin/login":
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": f"JSON parse error: {e}"})
+                return
+            pwd = str(payload.get("password") or "").strip()
+            if verify_password(pwd, getattr(config, "ADMIN_PASSWORD_HASH", "")) or verify_password(pwd, config.ADMIN_PASSWORD):
+                token = create_admin_session("Rajesh Sharma")
+                self._send_json(200, {
+                    "ok": True,
+                    "token": token,
+                    "workshop": config.WORKSHOP_NAME,
+                    "carpenter": config.CARPENTER_NAME,
+                    "expires_in": 86400,
+                })
+            else:
+                self._send_json(401, {"ok": False, "error": "Invalid admin password"})
+            return
+
         # 1. Meta WhatsApp Webhook Inbound Message Endpoint
         if path == "/webhook/whatsapp":
+            if not public_api_limiter.is_allowed(client_ip):
+                self._send_json(429, {"ok": False, "error": "Too many webhook requests."})
+                return
+
             # HMAC SHA-256 payload authenticity validation
             sig_header = self.headers.get("X-Hub-Signature-256")
             if config.is_app_secret_configured:
@@ -535,6 +674,9 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # 2. Simulator Direct API (Synchronous simulation for the web UI)
         if path == "/api/simulate":
+            if not simulation_limiter.is_allowed(client_ip):
+                self._send_json(429, {"ok": False, "error": "Rate limit exceeded. Please wait a moment."})
+                return
             try:
                 payload = json.loads(raw_body.decode("utf-8"))
             except Exception as e:
@@ -567,6 +709,39 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "latency_ms": agent_result["latency_ms"],
                 "session": agent_result["session"],
             })
+            return
+
+        # Marketing Assistant: Generate Content API
+        if path == "/api/growth/marketing/generate":
+            if not self._is_admin_authenticated():
+                self._send_json(401, {"ok": False, "error": "Admin authentication required"})
+                return
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": f"JSON parse error: {e}"})
+                return
+            cat = payload.get("category", "wardrobe")
+            obj = payload.get("objective", "education")
+            fmt = payload.get("format_type", "instagram_post")
+            lang = payload.get("language", "en")
+            content = growth_engine.generate_marketing_content(cat, obj, fmt, lang)
+            self._send_json(200, {"ok": True, "marketing_content": content})
+            return
+
+        # Quotations: Calculate Turnkey Estimate API
+        if path == "/api/quotations/calculate":
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": f"JSON parse error: {e}"})
+                return
+            p_type = payload.get("project_type", "Custom Wardrobe")
+            dims = payload.get("dimensions", "10x8")
+            finish = payload.get("finish", "laminate")
+            dim_info = pricing_engine.parse_dimension_details(dims)
+            breakdown = pricing_engine.calculate_turnkey_breakdown(p_type, dim_info, finish)
+            self._send_json(200, {"ok": True, "breakdown": breakdown})
             return
 
         # Phase 2: Appointments API
@@ -760,6 +935,17 @@ class CarpenterRequestHandler(http.server.BaseHTTPRequestHandler):
                 "source": "manual_carpenter_override",
             })
             session.updated_at = time.time()
+            session.human_handover = True
+
+            # Persist to database
+            crm.append_message(
+                phone=phone,
+                role="model",
+                text=text,
+                stage=session.lead_status or "HUMAN_HANDOVER",
+                source="manual_carpenter_override",
+            )
+            crm.set_human_handover(phone, True)
 
             dispatch_res = whatsapp_channel.send_message(phone, text)
             audit_logs.log("MANUAL_REPLY", f"Master Carpenter sent manual message to {phone}")

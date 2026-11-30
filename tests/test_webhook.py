@@ -37,6 +37,10 @@ class TestCarpenterAgent(unittest.TestCase):
     """Test Master Carpenter AI Persona, metadata extraction, and multi-turn context."""
 
     def setUp(self):
+        from app.database import db
+        conn = db.get_connection()
+        conn.execute("DELETE FROM appointments")
+        conn.commit()
         self.store = SessionStore()
         self.agent = CarpenterAgent(session_store=self.store)
 
@@ -167,6 +171,12 @@ class TestCarpenterAgent(unittest.TestCase):
 
 class TestWhatsAppChannel(unittest.TestCase):
     """Test outbound WhatsApp Web bridge and wa.me deep links."""
+
+    def setUp(self):
+        from app.database import db
+        conn = db.get_connection()
+        conn.execute("DELETE FROM appointments")
+        conn.commit()
 
     def test_web_url(self):
         channel = WhatsAppChannel()

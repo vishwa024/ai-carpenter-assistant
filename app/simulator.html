@@ -273,6 +273,35 @@
       margin-top: 4px;
     }
 
+    .opt-choice-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px dashed rgba(0, 0, 0, 0.15);
+    }
+
+    .opt-choice-btn {
+      background: #ffffff;
+      color: #0369a1;
+      border: 1px solid #0284c7;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+      transition: all 0.15s;
+    }
+
+    .opt-choice-btn:hover {
+      background: #0284c7;
+      color: #ffffff;
+      transform: translateY(-1px);
+    }
+
     .ticks {
       color: #53bdeb;
       font-weight: bold;
@@ -953,8 +982,24 @@
         ? `<button class="wa-send-btn" onclick='sendReplyToWhatsApp(${JSON.stringify(text)})'>💬 Send to WhatsApp</button>`
         : '';
 
+      let optionsHtml = '';
+      if (sender === 'carpenter' && text) {
+        const lines = text.split('\n');
+        const optionLines = lines.filter(l => /^\s*(?:🔘\s*)?\[\d+\]/.test(l));
+        if (optionLines.length > 0) {
+          const chips = optionLines.map(l => {
+            const numMatch = l.match(/\[(\d+)\]/);
+            const num = numMatch ? numMatch[1] : '1';
+            const cleanText = l.replace(/^[\s🔘*]+/, '').replace(/[*_]/g, '').trim();
+            return `<button class="opt-choice-btn" onclick="sendQuick('${num}')">👉 ${cleanText}</button>`;
+          }).join('');
+          optionsHtml = `<div class="opt-choice-group">${chips}</div>`;
+        }
+      }
+
       bubble.innerHTML = `
         ${formatWhatsApp(text)}
+        ${optionsHtml}
         ${waBtn}
         <div class="bubble-meta">
           <span>${timeStr} ${metaInfo ? `• ${metaInfo}` : ''}</span>

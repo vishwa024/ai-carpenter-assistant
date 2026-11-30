@@ -18,13 +18,20 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.database import db
+from app.config import config
 
 logger = logging.getLogger("carpenter.pricing")
 
-# Default Baseline Rates (Per Sq. Ft / Unit) - Verified Ahmedabad Workshop Benchmarks
-TAX_RATE_GST = 0.18        # 18% GST standard on modular woodwork fabrication
+# Default Baseline Rates & Configured Tax Settings
 WASTAGE_FACTOR = 0.10      # 10% standard workshop cutting & grain matching wastage
 APPROVED_MARGIN = 0.15     # 15% standard workshop profit margin
+
+
+def get_active_tax_rate() -> float:
+    """Return configured workshop GST rate or 0.0 if exempt/composition."""
+    if getattr(config, "GST_ENABLED", True) and getattr(config, "TAX_REGIME", "regular") == "regular":
+        return float(getattr(config, "GST_RATE", 0.18))
+    return 0.0
 
 
 def parse_dimension_details(dim_str: Optional[str], text_lower: str = "") -> Dict[str, Any]:
@@ -204,8 +211,9 @@ class PricingEngine:
         # 7. Workshop Approved Margin
         margin_amount = round(direct_cost * APPROVED_MARGIN, 2)
 
-        # 8. Taxes (GST)
-        tax_amount = round((direct_cost + margin_amount) * TAX_RATE_GST, 2)
+        # 8. Taxes (Configurable Workshop GST / Tax Regime)
+        tax_rate = get_active_tax_rate()
+        tax_amount = round((direct_cost + margin_amount) * tax_rate, 2)
 
         # Total Estimated Turnkey Price
         total_estimate = direct_cost + margin_amount + tax_amount
@@ -228,11 +236,86 @@ class PricingEngine:
                 "direct_cost": direct_cost,
                 "approved_margin": margin_amount,
                 "taxes_gst_18pct": tax_amount,
+                "tax_regime": getattr(config, "TAX_REGIME", "regular"),
+                "gst_applicable": tax_rate > 0,
                 "total_exact": total_estimate,
             },
             "total_turnkey": rounded_total,
             "rate_per_sqft": rate_per_sqft,
             "timeline": "12 to 16 working days workshop fabrication + 2 days on-site installation",
+        }
+
+    def calculate_chair_quote(self, qty: int = 4, timber_type: str = "sheesham") -> Dict[str, Any]:
+        """Unit-based quote calculation for custom wooden chairs."""
+        qty = max(1, qty)
+        is_teak = "teak" in timber_type.lower() or "sagwan" in timber_type.lower()
+        rate_per_chair = 4200 if is_teak else 3200
+        total_cost = qty * rate_per_chair
+        return {
+            "type": "custom_chair",
+            "qty": qty,
+            "timber_type": "Solid CP Teak" if is_teak else "Solid Sheesham",
+            "rate_per_chair": rate_per_chair,
+            "total_net": total_cost,
+            "specifications": "Seasoned hardwood, authentic mortise & tenon joints, 40D Sleepwell high-resilience foam, stain-resistant fabric, 4-coat PU polish.",
+            "timeline": "8 to 12 working days",
+        }
+
+    def calculate_sofa_quote(self, seats: int = 3, style: str = "standard", timber_type: str = "sheesham") -> Dict[str, Any]:
+        """Unit-based quote calculation for custom wooden sofas."""
+        if seats == 3:
+            net_price = 22000
+            desc = "Solid 3-Seater Sofa"
+        elif seats >= 5 and "l" not in style.lower():
+            net_price = 35000
+            desc = "Solid 5-Seater Sofa Set (3+1+1)"
+        elif "l" in style.lower() or "sectional" in style.lower():
+            net_price = 48000
+            desc = "L-Shape Sectional Wooden Sofa"
+        else:
+            net_price = max(18000, seats * 7500)
+            desc = f"{seats}-Seater Custom Sofa"
+
+        return {
+            "type": "custom_sofa",
+            "seats": seats,
+            "style": desc,
+            "timber_type": "Solid CP Teak / Sheesham",
+            "total_net": net_price,
+            "specifications": "100% kiln-seasoned hardwood frame, 40D high-resilience foam, removable washable upholstery covers, doorstep delivery.",
+            "timeline": "12 to 15 working days",
+        }
+
+    def calculate_bed_quote(self, size: str = "king", storage_type: str = "hydraulic") -> Dict[str, Any]:
+        """Unit-based quote calculation for custom wooden storage beds."""
+        is_king = "king" in size.lower()
+        is_hyd = "hydraulic" in storage_type.lower()
+
+        if is_king and is_hyd:
+            net_price = 42000
+            desc = "King Size Hydraulic Bed (approx 6.5ft x 6ft)"
+            specs = "18mm IS 710 marine ply carcass, heavy-duty gas hydraulic lift pump, cushioned headboard, 1mm laminate."
+        elif is_king and not is_hyd:
+            net_price = 32000
+            desc = "King Size Platform Bed with Storage Drawers (approx 6.5ft x 6ft)"
+            specs = "Solid timber framing with smooth-glide bottom storage drawers and 1mm laminate."
+        elif not is_king and is_hyd:
+            net_price = 36000
+            desc = "Queen Size Hydraulic Bed (approx 6.5ft x 5ft)"
+            specs = "IS 710 marine ply carcass with heavy hydraulic lift pump and cushioned headboard."
+        else:
+            net_price = 26000
+            desc = "Queen Size Platform Bed (approx 6.5ft x 5ft)"
+            specs = "Hardwood ply with 1mm laminate and 2 bottom pull-out storage drawers."
+
+        return {
+            "type": "custom_bed",
+            "size": "King" if is_king else "Queen",
+            "storage_type": "Hydraulic Lift" if is_hyd else "Bottom Drawers",
+            "description": desc,
+            "total_net": net_price,
+            "specifications": specs,
+            "timeline": "12 to 15 working days",
         }
 
     def generate_three_level_quote(

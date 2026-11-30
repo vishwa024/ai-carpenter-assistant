@@ -59,7 +59,7 @@ class Config:
 
     # Gemini API settings
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     # Meta WhatsApp Cloud API settings
     WHATSAPP_TOKEN: str = os.getenv("WHATSAPP_TOKEN", "")
@@ -74,6 +74,18 @@ class Config:
     WORKSHOP_NAME: str = os.getenv("WORKSHOP_NAME", "Heritage Woodworks & Joinery")
     CARPENTER_NAME: str = os.getenv("CARPENTER_NAME", "Rajesh Sharma")
     ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "heritage2026")
+    ADMIN_PASSWORD_HASH: str = os.getenv("ADMIN_PASSWORD_HASH", "")
+
+    # Business & Tax Configurations (Workshop Verified)
+    GST_ENABLED: bool = os.getenv("GST_ENABLED", "true").lower() in ("true", "1", "yes")
+    GST_RATE: float = float(os.getenv("GST_RATE", "0.18"))
+    TAX_REGIME: str = os.getenv("TAX_REGIME", "regular")  # 'regular', 'composition', 'exempt'
+    DISCOUNT_MAX_AUTO: float = float(os.getenv("DISCOUNT_MAX_AUTO", "0.05"))  # 5% max auto negotiable
+    WORKSHOP_TIMEZONE: str = os.getenv("WORKSHOP_TIMEZONE", "Asia/Kolkata")
+    WORKSHOP_CITY: str = os.getenv("WORKSHOP_CITY", "Ahmedabad")
+
+    # Virtual Consultation SLA Configuration
+    ENABLE_2HR_SLA_PROMISE: bool = os.getenv("ENABLE_2HR_SLA_PROMISE", "false").lower() in ("true", "1", "yes")
 
     @property
     def is_whatsapp_configured(self) -> bool:

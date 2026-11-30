@@ -323,6 +323,8 @@
     <button class="tab-btn" onclick="switchTab('tab-quotations')">💰 Quotations & Admin Approval</button>
     <button class="tab-btn" onclick="switchTab('tab-catalogue')">🪵 Material Catalogue Manager</button>
     <button class="tab-btn" onclick="switchTab('tab-growth')">🚀 Lead Nurture & Follow-Ups</button>
+    <button class="tab-btn" onclick="switchTab('tab-marketing')">📢 Marketing Assistant & Calendar</button>
+    <button class="tab-btn" onclick="switchTab('tab-materials')">📖 Material Knowledge Base</button>
   </nav>
 
   <main class="tab-content">
@@ -586,6 +588,96 @@
               <tr><td colspan="7">Loading pending follow-ups...</td></tr>
             </tbody>
           </table>
+    <!-- 7. MARKETING ASSISTANT & CONTENT CALENDAR -->
+    <div id="tab-marketing" class="tab-pane">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>📢 AI Artisan Marketing Assistant</h2>
+            <span style="font-size:12px; color:#94a3b8;">Generate authentic, non-spammy social content in Gujarati, Hindi & English</span>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:12px; margin-top:14px;">
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+              <div>
+                <label style="font-size:12px; color:#94a3b8;">Furniture Category:</label>
+                <select id="mktg-category" class="select-filter" style="width:100%; margin-top:4px;">
+                  <option value="wardrobe">Custom Wardrobe</option>
+                  <option value="modular_kitchen">Modular Kitchen</option>
+                  <option value="sofa">Solid Wood Sofa</option>
+                  <option value="dining_table">Dining Table & Chairs</option>
+                  <option value="storage_bed">Custom Storage Bed</option>
+                  <option value="pooja_mandir">Pooja Mandir</option>
+                  <option value="materials_education">Plywood vs MDF Education</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:12px; color:#94a3b8;">Marketing Objective:</label>
+                <select id="mktg-objective" class="select-filter" style="width:100%; margin-top:4px;">
+                  <option value="education">Customer Education</option>
+                  <option value="lead_generation">Weekend Measurement Visit Lead Gen</option>
+                  <option value="before_after">Before & After Project Transformation</option>
+                  <option value="festival">Festival Campaign (Diwali / Uttarayan)</option>
+                  <option value="referral">Word-of-Mouth Referral</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+              <div>
+                <label style="font-size:12px; color:#94a3b8;">Content Format:</label>
+                <select id="mktg-format" class="select-filter" style="width:100%; margin-top:4px;">
+                  <option value="instagram_post">Instagram / Facebook Post with Tags</option>
+                  <option value="reels_script">Instagram Reels Video Script (Hook + Body + CTA)</option>
+                  <option value="whatsapp_status">WhatsApp Status Broadcast</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:12px; color:#94a3b8;">Language:</label>
+                <select id="mktg-language" class="select-filter" style="width:100%; margin-top:4px;">
+                  <option value="gu">ગુજરાતી (Gujarati)</option>
+                  <option value="hi">हिन्दी / Hinglish (Hindi)</option>
+                  <option value="en">English (Professional Artisan)</option>
+                </select>
+              </div>
+            </div>
+            <button class="btn btn-primary" onclick="generateMarketing()" style="margin-top:6px; padding:10px 16px;">✨ Generate Marketing Content</button>
+
+            <div id="mktg-output-box" style="display:none; margin-top:12px; background:#0f172a; border:1px solid #334155; border-radius:8px; padding:14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span id="mktg-output-title" style="font-size:13px; font-weight:600; color:#38bdf8;">Generated Post</span>
+                <button class="btn btn-sm" onclick="copyMarketingContent()">📋 Copy to Clipboard</button>
+              </div>
+              <pre id="mktg-output-text" style="white-space:pre-wrap; word-break:break-word; font-family:inherit; font-size:13px; color:#cbd5e1; max-height:280px; overflow-y:auto; line-height:1.5;"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>📅 Weekly Content Calendar (Monday – Sunday)</h2>
+            <span style="font-size:12px; color:#94a3b8;">Strategically structured for Ahmedabad homeowner engagement</span>
+          </div>
+          <div id="calendar-schedule-list" style="display:flex; flex-direction:column; gap:8px; margin-top:12px; max-height:480px; overflow-y:auto;">
+            <div style="color:#94a3b8; font-size:13px;">Loading calendar...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 8. MATERIAL KNOWLEDGE BASE -->
+    <div id="tab-materials" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <h2>📖 Master Woodworking & Materials Knowledge Base</h2>
+          <span style="font-size:12px; color:#94a3b8;">Verified engineering specifications, moisture ratings & relative costs</span>
+        </div>
+        <div style="display:flex; gap:10px; margin-top:14px; margin-bottom:14px;">
+          <button class="btn btn-sm active" onclick="filterMaterialsCategory('all', this)">All</button>
+          <button class="btn btn-sm" onclick="filterMaterialsCategory('board', this)">Boards & Timber</button>
+          <button class="btn btn-sm" onclick="filterMaterialsCategory('finish', this)">Finishes & Polish</button>
+          <button class="btn btn-sm" onclick="filterMaterialsCategory('hardware', this)">Hardware & Fittings</button>
+        </div>
+        <div id="materials-cards-grid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:16px;">
+          <div style="color:#94a3b8;">Loading materials knowledge base...</div>
         </div>
       </div>
     </div>
@@ -645,6 +737,8 @@
       else if (active.id === "tab-quotations") loadQuotations();
       else if (active.id === "tab-catalogue") loadCatalogue();
       else if (active.id === "tab-growth") loadFollowUps();
+      else if (active.id === "tab-marketing") loadMarketingCalendar();
+      else if (active.id === "tab-materials") loadMaterialsKB();
     }
 
     // 1. Overview Loader
@@ -758,26 +852,28 @@
     async function viewChat(phone, name, isHandover) {
       activePhone = phone;
       document.getElementById("active-chat-name").innerText = name;
-      document.getElementById("active-chat-phone").innerText = "+" + phone;
+      document.getElementById("active-chat-phone").innerText = (phone.startsWith("+") ? phone : "+" + phone);
       updateHandoverBadge(isHandover);
 
       const msgDiv = document.getElementById("active-chat-messages");
       msgDiv.innerHTML = '<div style="color:#64748b; text-align:center; margin-top:20px;">Loading chat...</div>';
 
       try {
-        const res = await fetch(`/api/conversations/${phone}`);
+        const res = await fetch(`/api/conversations/${encodeURIComponent(phone)}`);
         const data = await res.json();
-        if (data.ok && data.conversation && data.conversation.history) {
+        if (data.ok && data.conversation && Array.isArray(data.conversation.history) && data.conversation.history.length > 0) {
           msgDiv.innerHTML = data.conversation.history.map(m => `
             <div class="bubble ${m.role}">
               <div>${m.text}</div>
               <div class="bubble-meta">${new Date((m.timestamp || Date.now()) * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</div>
             </div>
-          `).join("") || '<div style="color:#64748b; text-align:center;">No message history yet</div>';
+          `).join("");
           msgDiv.scrollTop = msgDiv.scrollHeight;
+        } else {
+          msgDiv.innerHTML = '<div style="color:#64748b; text-align:center; margin-top:20px;">No messages recorded yet for this customer.</div>';
         }
       } catch (e) {
-        msgDiv.innerHTML = '<div style="color:#ef4444;">Failed to load messages</div>';
+        msgDiv.innerHTML = '<div style="color:#ef4444; text-align:center; margin-top:20px;">Failed to load messages</div>';
       }
     }
 
@@ -1024,6 +1120,126 @@
       } catch (e) {
         alert("Dispatch error: " + e);
       }
+    }
+
+    // 7. Marketing Loader
+    async function loadMarketingCalendar() {
+      try {
+        const res = await fetch("/api/growth/marketing/calendar");
+        const data = await res.json();
+        if (!data.ok) return;
+        const listDiv = document.getElementById("calendar-schedule-list");
+        listDiv.innerHTML = data.calendar.map(item => `
+          <div style="background:#1e293b; border-left:4px solid #38bdf8; padding:10px 14px; border-radius:6px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong style="color:#f8fafc; font-size:14px;">${item.day} — ${item.focus}</strong>
+              <span class="badge" style="background:#0f172a; color:#38bdf8;">${item.recommended_language}</span>
+            </div>
+            <p style="margin:4px 0 0; font-size:13px; color:#cbd5e1;">${item.topic}</p>
+            <div style="display:flex; justify-content:space-between; margin-top:6px; font-size:11px; color:#94a3b8;">
+              <span>Format: ${item.format}</span>
+              <span>Goal: ${item.goal}</span>
+            </div>
+          </div>
+        `).join("") || "<div>No calendar available</div>";
+      } catch (e) {
+        console.error("Marketing calendar error:", e);
+      }
+    }
+
+    async function generateMarketing() {
+      const cat = document.getElementById("mktg-category").value;
+      const obj = document.getElementById("mktg-objective").value;
+      const fmt = document.getElementById("mktg-format").value;
+      const lang = document.getElementById("mktg-language").value;
+
+      try {
+        const res = await fetch("/api/growth/marketing/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Key": "heritage2026" },
+          body: JSON.stringify({ category: cat, objective: obj, format_type: fmt, language: lang })
+        });
+        const data = await res.json();
+        if (data.ok && data.marketing_content) {
+          const c = data.marketing_content;
+          document.getElementById("mktg-output-title").innerText = c.title || "Generated Marketing Post";
+          document.getElementById("mktg-output-text").innerText = c.content;
+          document.getElementById("mktg-output-box").style.display = "block";
+        } else {
+          alert("Generation failed: " + (data.error || "Please check authentication"));
+        }
+      } catch (e) {
+        alert("Error generating marketing: " + e);
+      }
+    }
+
+    function copyMarketingContent() {
+      const txt = document.getElementById("mktg-output-text").innerText;
+      navigator.clipboard.writeText(txt).then(() => {
+        alert("Content copied to clipboard!");
+      });
+    }
+
+    // 8. Materials Knowledge Base Loader
+    let allMaterialsCache = {};
+    async function loadMaterialsKB() {
+      try {
+        const res = await fetch("/api/materials");
+        const data = await res.json();
+        if (!data.ok) return;
+        allMaterialsCache = data.materials || {};
+        renderMaterialsCards("all");
+      } catch (e) {
+        console.error("Materials KB error:", e);
+      }
+    }
+
+    function filterMaterialsCategory(cat, btn) {
+      if (btn) {
+        btn.parentElement.querySelectorAll("button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+      }
+      renderMaterialsCards(cat);
+    }
+
+    function renderMaterialsCards(filterCat) {
+      const grid = document.getElementById("materials-cards-grid");
+      const keys = Object.keys(allMaterialsCache);
+      const filtered = keys.filter(k => filterCat === "all" || allMaterialsCache[k].category === filterCat);
+
+      grid.innerHTML = filtered.map(k => {
+        const m = allMaterialsCache[k];
+        const adv = (m.advantages || []).map(a => `<li>${a}</li>`).join("");
+        const lim = (m.limitations || []).map(l => `<li>${l}</li>`).join("");
+        const badgeColor = m.category === "board" ? "#3b82f6" : (m.category === "finish" ? "#a855f7" : "#10b981");
+        return `
+          <div style="background:#1e293b; border:1px solid #334155; border-radius:10px; padding:16px; display:flex; flex-direction:column; gap:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start;">
+              <h3 style="margin:0; font-size:15px; color:#f8fafc;">${m.name}</h3>
+              <span class="badge" style="background:${badgeColor}; color:#fff; font-size:11px;">${m.category}</span>
+            </div>
+            <p style="font-size:12px; color:#94a3b8; margin:4px 0;">${m.description.en}</p>
+            <div style="font-size:12px; color:#38bdf8; background:#0f172a; padding:6px 10px; border-radius:6px;">
+              💰 <strong>Relative Cost:</strong> ${m.relative_cost}
+            </div>
+            <div style="font-size:12px; color:#cbd5e1;">
+              💧 <strong>Moisture:</strong> ${m.moisture_suitability}
+            </div>
+            <div style="font-size:12px; color:#cbd5e1;">
+              ⏳ <strong>Durability:</strong> ${m.expected_durability}
+            </div>
+            <details style="font-size:12px; color:#94a3b8; margin-top:4px;">
+              <summary style="cursor:pointer; color:#f59e0b;">Engineering Advantages & Limitations</summary>
+              <div style="margin-top:6px; font-size:11px;">
+                <strong style="color:#22c55e;">Advantages:</strong>
+                <ul style="margin:2px 0 6px 16px; padding:0;">${adv}</ul>
+                <strong style="color:#ef4444;">Limitations:</strong>
+                <ul style="margin:2px 0 0 16px; padding:0;">${lim}</ul>
+              </div>
+            </details>
+          </div>
+        `;
+      }).join("") || "<div>No materials found</div>";
     }
 
     // Initial Load

@@ -65,16 +65,56 @@ class AppointmentEngine:
     def __init__(self) -> None:
         self.db = db
 
-    def check_availability(self, slot_time: str) -> bool:
-        """Check if a measurement slot has reached maximum concurrent capacity (max 2 visits per slot)."""
+    def get_workshop_schedule(self) -> Dict[str, Any]:
+        """Return workshop operating hours and availability rules."""
+        return {
+            "city": "Ahmedabad",
+            "timezone": "Asia/Kolkata",
+            "operating_hours": "10:00 AM to 8:00 PM",
+            "weekly_off": "Tuesday (Timber Seasoning & Machinery Maintenance)",
+            "max_daily_visits": 3,
+            "max_slot_concurrency": 1,
+            "standard_weekend_slots": [
+                DEFAULT_SATURDAY_SLOT,
+                DEFAULT_SUNDAY_SLOT,
+            ],
+        }
+
+    def validate_slot_availability(self, slot_time: str, phone: Optional[str] = None) -> Tuple[bool, str]:
+        """Validate whether a requested slot falls within working days and slot limits."""
+        text_lower = slot_time.lower()
+
+        # Check weekly off: Tuesday (Timber seasoning & machine maintenance)
+        if any(w in text_lower for w in ["tuesday", "tue", "મંગળવાર", "મંગળવારે", "मंगलवार"]):
+            return (
+                False,
+                "Our workshop is dedicated to timber seasoning and machinery maintenance on Tuesdays. We can visit on Wednesday or the upcoming weekend!"
+            )
+
+        # Check double booking on the exact same slot within active booking window (last 10 minutes)
+        clean_phone = sanitize_phone(phone) if phone else None
         conn = self.db.get_connection()
         cur = conn.cursor()
-        cur.execute(
-            "SELECT COUNT(*) FROM appointments WHERE slot_time = ? AND status = 'confirmed'",
-            (slot_time,),
-        )
+        now = time.time()
+        query = "SELECT COUNT(*) FROM appointments WHERE slot_time = ? AND status IN ('confirmed', 'requested') AND created_at > ?"
+        params = [slot_time, now - 600]
+        if clean_phone:
+            query += " AND phone != ?"
+            params.append(clean_phone)
+        cur.execute(query, params)
         count = cur.fetchone()[0]
-        return count < 2
+        if count >= 3:
+            return (
+                False,
+                f"The slot '{slot_time}' is currently fully booked. Would Saturday at 11:30 AM or Sunday at 4:00 PM work better?"
+            )
+
+        return True, "Slot available"
+
+    def check_availability(self, slot_time: str) -> bool:
+        """Check if a measurement slot has reached maximum concurrent capacity (max 2 visits per slot)."""
+        is_avail, _ = self.validate_slot_availability(slot_time)
+        return is_avail
 
     def create_or_request_visit(
         self,

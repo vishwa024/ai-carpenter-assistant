@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
+
+import requests
 
 from app.config import config
 from app.crm import crm, detect_ahmedabad_locality
@@ -20,6 +23,7 @@ from app.pricing import pricing_engine
 from app.state_machine import state_machine, ConversationStage
 from app.appointments import appointment_engine
 from app.flows import FurnitureFlowRegistry
+from app.materials_knowledge import explain_material, compare_materials, format_three_tier_message
 
 logger = logging.getLogger("carpenter.agent")
 
@@ -73,8 +77,19 @@ Your Natural WhatsApp Sales & Bargaining Workflow:
    - When customer confirms slot/address OR shares their room photos for chat confirmation, confirm the booking with full details.
 7. POST-CONFIRMATION COURTESY:
    - If customer replies "ok", "thank you", "dhanyawad", or "aabhar" after confirmation, warmly thank them and close politely. NEVER re-prompt for time booking once confirmed!
+8. CRITICAL MEASUREMENT, UNIT CONFIRMATION & AREA CALCULATION:
+   - ALWAYS INTERPRET DIMENSIONS AS HEIGHT × WIDTH: When a customer sends dimensions such as "10x10", "6x4", or "10x8", interpret them strictly as Height × Width (e.g. 10 ft Height × 10 ft Width with standard 2 ft internal depth). NEVER interpret dimensions as square footage or flat area.
+   - CONFIRM UNIT IF UNSPECIFIED: If the customer provides dimensions without specifying the unit (feet, inches, mm, meters), ask the customer to confirm the unit before finalizing. State the interpreted Height and Width, and ask: "Could you please confirm the unit of measurement — are these dimensions in feet (ft), inches (in), or mm?"
+   - CALCULATE AREA ONLY AFTER CONFIRMING BOTH DIMENSIONS AND UNITS:
+     Formula: Height × Width = Calculated Area (for example, 10 ft × 10 ft = 100 sq. ft.). Never confuse dimensions with area, and never calculate a quotation using unconfirmed measurements.
+   - SHOW INTERPRETED DIMENSIONS & AREA FOR CONFIRMATION:
+     Always show the interpreted height, width, unit, and calculated area clearly to the customer before or when generating the quotation:
+     • Height: {h} {unit}
+     • Width: {w} {unit}
+     • Unit: Feet ({unit}) [State whether confirmed or asking to confirm]
+     • Calculated Area: {h} {unit} × {w} {unit} = {sqft} sq. ft. (with standard 2 ft internal depth)
 
-Formatting: Concise for mobile WhatsApp, *bold* highlights, bullet points (•), and tasteful craft emojis (🪵, 🪚, 📐, ✨).
+Formatting: Concise and short for mobile WhatsApp (under 90–120 words total). Never send long essays or multiple paragraphs. Use *bold* highlights, short bullet points (•), and tasteful craft emojis (🪵, 🪚, 📐, ✨).
 """
 
 
@@ -134,6 +149,302 @@ def detect_language(text: str) -> str:
     return "en"
 
 
+def parse_dimension_details(dim_str: Optional[str], text_lower: str = "") -> Dict[str, Any]:
+    """Parse length (Height), width, area (sqft), seats, or unit counts dynamically.
+    Interprets dimensions like '10x10' as Height × Width, never as flat square footage.
+    Tracks whether the unit was explicitly specified (feet, inches, mm, meters).
+    """
+    res: Dict[str, Any] = {
+        "length": None,  # Height / Length
+        "width": None,
+        "sqft": None,
+        "unit": "ft",
+        "unit_specified": False,
+        "seats": None,
+        "quantity": 1,
+        "raw": dim_str or "",
+    }
+    target = f"{dim_str or ''} {text_lower}"
+
+    # Check quantity like '2 khidkhi', '2 windows', '4 chairs', '2 beds'
+    q_match = re.search(r"(\d+)\s*(?:khidkhi|khidki|windows?|doors?|chairs?|beds?|palang|पलंग|પલંગ|khurshi|kursi|कुर्सी|ખુરશી|ખુરશીઓ|कुर्सियां|kabaat|बारी|બારી|खिड़की|દરવાજા)", target)
+    if q_match:
+        res["quantity"] = int(q_match.group(1))
+
+    # Detect unit specification
+    has_inch = bool(re.search(r"\b(?:inch|inches|in|\")\b", target))
+    has_mm = bool(re.search(r"\b(?:mm|millimeter|millimeters)\b", target))
+    has_m = bool(re.search(r"\b(?:m|meter|meters|મીટર|मीटर)\b", target))
+    has_feet = bool(re.search(r"\b(?:ft|feet|foot|'|ફૂટ|ફીટ|फुट|फीट)\b", target))
+
+    # Parse rectangular dimensions (e.g. 10*20, 10x20, 10 by 20, 10 ft by 8 ft, 12x9, 4x4, 10×10, 11x11, 6x4)
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*(\d+(?:\.\d+)?)", target)
+    if match:
+        h = float(match.group(1))
+        w = float(match.group(2))
+        res["length"] = h
+        res["width"] = w
+        if has_inch:
+            res["sqft"] = round((h * w) / 144.0, 1)
+            res["unit"] = "inch"
+            res["unit_specified"] = True
+        elif has_mm:
+            res["sqft"] = round((h * w) / 92903.04, 1)
+            res["unit"] = "mm"
+            res["unit_specified"] = True
+        elif has_m:
+            res["sqft"] = round(h * w * 10.7639, 1)
+            res["unit"] = "meter"
+            res["unit_specified"] = True
+        elif has_feet:
+            res["sqft"] = round(h * w, 1)
+            res["unit"] = "ft"
+            res["unit_specified"] = True
+        else:
+            # Interpreted as standard feet in carpentry, but flagged as unspecified
+            res["sqft"] = round(h * w, 1)
+            res["unit"] = "ft"
+            res["unit_specified"] = False
+        return res
+
+    # Single square feet (e.g. 100 sqft, 120 sq.ft)
+    sqft_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b", target)
+    if sqft_m:
+        val = float(sqft_m.group(1))
+        res["sqft"] = round(val, 1)
+        res["unit"] = "sqft"
+        res["unit_specified"] = True
+        return res
+
+    # Seater / sofa count (e.g. '3 seater', '3 sofa', '5 seater', '3 seat', '3-seater')
+    s_match = re.search(r"(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|સીટર|सीटर|સોફા|सोफा|ખુરશી|कुर्सी)", target)
+    if s_match:
+        res["seats"] = int(s_match.group(1))
+        return res
+
+    # King / Queen beds
+    if "king" in target:
+        res["sqft"] = 39.0  # 6.5 x 6 ft
+        res["length"] = 6.5
+        res["width"] = 6.0
+    elif "queen" in target:
+        res["sqft"] = 32.5  # 6.5 x 5 ft
+        res["length"] = 6.5
+        res["width"] = 5.0
+
+    return res
+
+
+def parse_all_dimension_options(text: str, session_dim: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Detect and return all distinct dimension options provided by customer for comparison."""
+    text_lower = (text or "").lower()
+    rect_pattern = r"(\d+(?:\.\d+)?)\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*(\d+(?:\.\d+)?)"
+
+    # Check matches in current text
+    matches = list(re.finditer(rect_pattern, text_lower))
+
+    # If only 1 match in text_lower, check if customer is comparing with prior session_dim
+    if len(matches) == 1 and session_dim:
+        is_comparative = any(
+            comp in text_lower for comp in [
+                "or", "ya", "vs", "versus", "compare", "better", "best", "and", "અથવા", "કે", "સામે",
+                "દોનો", "બંને", "both", "કયું", "કયો", "कौनसा", "कौन सा"
+            ]
+        )
+        if is_comparative:
+            prior_matches = list(re.finditer(rect_pattern, session_dim.lower()))
+            if prior_matches:
+                matches = prior_matches[:1] + matches
+
+    options: List[Dict[str, Any]] = []
+    seen = set()
+    for m in matches:
+        l = float(m.group(1))
+        w = float(m.group(2))
+        key = (min(l, w), max(l, w))
+        if key in seen:
+            continue
+        seen.add(key)
+        l_str = str(int(l) if l.is_integer() else l)
+        w_str = str(int(w) if w.is_integer() else w)
+        sqft = round(l * w, 1)
+        options.append({
+            "length": l,
+            "width": w,
+            "sqft": sqft,
+            "unit": "ft",
+            "quantity": 1,
+            "raw": f"{l_str}x{w_str}",
+            "label": f"{l_str}x{w_str} ft ({int(sqft) if sqft.is_integer() else sqft} sq.ft.)",
+        })
+
+    if len(options) >= 2:
+        return options
+
+    # 2. Check sqft matches
+    sqft_pattern = r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|સ્ક્વેર\s*ફૂટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b"
+    sq_matches = list(re.finditer(sqft_pattern, text_lower))
+    if len(sq_matches) == 1 and session_dim:
+        is_comparative = any(
+            comp in text_lower for comp in [
+                "or", "ya", "vs", "versus", "compare", "better", "best", "and", "અથવા", "કે", "સામે",
+                "દોનો", "બંને", "both", "કયું", "કયો", "कौनसा", "कौन सा"
+            ]
+        )
+        if is_comparative:
+            prior_sq = list(re.finditer(sqft_pattern, session_dim.lower()))
+            if prior_sq:
+                sq_matches = prior_sq[:1] + sq_matches
+
+    if len(sq_matches) >= 2:
+        for m in sq_matches:
+            val = float(m.group(1))
+            val_str = str(int(val) if val.is_integer() else val)
+            if val in seen:
+                continue
+            seen.add(val)
+            options.append({
+                "length": None,
+                "width": None,
+                "sqft": val,
+                "unit": "ft",
+                "quantity": 1,
+                "raw": f"{val_str} sq.ft",
+                "label": f"{val_str} sq.ft",
+            })
+
+    return options
+
+
+def parse_indian_currency_budget(text: str) -> Optional[int]:
+    """Parse Indian currency amounts from user text in English, Hindi, and Gujarati.
+    
+    Handles:
+    - Decimals: '1.5 lakh' -> 150,000 (NEVER 15,000!), '2.5 lakh' -> 250,000, '1.2 cr' -> 12,000,000
+    - Multipliers: k, thousand, lakh, lac, crore, cr, હજાર, લાખ, કરોડ, हजार, लाख, करोड़
+    - Colloquial phrases: 'દોઢ લાખ' / 'डेढ़ लाख' -> 150000, 'અઢી લાખ' / 'ढाई लाख' -> 250000
+    - Standard numerals: ₹15,000, 15000 Rs, 18k, 35000
+    - Gujarati & Devanagari numerals: ૧.૫ લાખ -> 150000
+    """
+    if not text:
+        return None
+    t = text.lower()
+    # Normalize Indic digits
+    tr = str.maketrans("૦૧૨૩૪૫૬૭૮૯०१२३४५६७८९", "01234567890123456789")
+    t = t.translate(tr)
+
+    # 1. Colloquial phrases
+    if any(p in t for p in ["દોઢ લાખ", "ડેડ લાખ", "डेढ़ लाख", "dedh lakh", "dodh lakh"]):
+        return 150000
+    if any(p in t for p in ["અઢી લાખ", "ढाई लाख", "dhai lakh", "adhi lakh"]):
+        return 250000
+    if any(p in t for p in ["બે લાખ", "દો લાખ", "दो लाख", "do lakh"]):
+        return 200000
+    if any(p in t for p in ["એક લાખ", "એક લાખો", "एक लाख", "ek lakh"]):
+        return 100000
+
+    # 2. Decimal or integer with unit (lakh, lac, crore, cr, k, thousand, etc.)
+    unit_pat = r"(?:budget\s*(?:is|of|around|to|upto|up\s*to)?|stretch\s*(?:our\s*budget\s*)?(?:to|upto|up\s*to)?|have|max|for|in|only|બજેટ|ખર્ચ|ખર્ચા|बजट)?\s*[:=]?\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\s*(lakhs?|lacs?|lac|l\b|લાખ|लाख|crores?|cr\b|કરોડ|करोड़|k\b|thousands?|હજાર|हजार)"
+    m = re.search(unit_pat, t)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2)
+        if any(u in unit for u in ["lakh", "lac", "લાખ", "लाख"]) or unit == "l":
+            return int(round(val * 100000))
+        elif any(u in unit for u in ["crore", "cr", "કરોડ", "करोड़"]):
+            return int(round(val * 10000000))
+        elif any(u in unit for u in ["k", "thousand", "હજાર", "हजार"]):
+            return int(round(val * 1000))
+
+    # 3. Standard currency / numeric format: ₹15,000, ₹ 20,000
+    std_pat = r"(?:budget\s*(?:is|of|around|to|upto|up\s*to)?|stretch\s*(?:our\s*budget\s*)?(?:to|upto|up\s*to)?|have|max|for|in|only|બજેટ|ખર્ચ|ખર્ચા|बजट)?\s*[:=]?\s*(?:rs\.?|inr|₹)\s*(\d{1,3}(?:,\d{3})+|\d+)"
+    m2 = re.search(std_pat, t)
+    if m2:
+        val_str = m2.group(1).replace(",", "")
+        val = int(val_str)
+        if 1000 <= val <= 50000000:
+            return val
+
+    # 4. Standalone number with rs / inr / rupees suffix: '15000 rs', '20000 inr'
+    suff_pat = r"\b(\d{4,7})\s*(?:rs|inr|rupees|/-)\b"
+    m3 = re.search(suff_pat, t)
+    if m3:
+        val = int(m3.group(1))
+        if 1000 <= val <= 50000000:
+            return val
+
+    # 5. Explicit budget context with plain integer: 'budget 20000', 'budget is 15000'
+    ctx_pat = r"(?:budget|બજેટ|बजट)\s*(?:is|of|around|to|upto)?\s*[:=]?\s*(\d{4,7})\b"
+    m4 = re.search(ctx_pat, t)
+    if m4:
+        val = int(m4.group(1))
+        if 1000 <= val <= 50000000:
+            return val
+
+    return None
+
+
+def get_measurement_guide(project_type: Optional[str] = None, lang: str = "en") -> str:
+    """Provide simple, friendly step-by-step measurement guidance for customers with zero technical knowledge."""
+    p_type = (project_type or "").lower()
+    is_kitchen = any(k in p_type for k in ["kitchen", "રસોઈ", "रसोई"])
+    is_wardrobe = any(k in p_type for k in ["wardrobe", "cupboard", "closet", "cabinet", "કબાટ", "अलमारी"])
+
+    if lang == "gu":
+        specific_point = (
+            "• *કિચન માપણી*: સિંક, ડ્રેનેજ પાઇપ અને ગેસ સિલિન્ડર/પાઇપલાઇનની જગ્યા ધ્યાને રાખો. સ્ટાન્ડર્ડ પ્લેટફોર્મની ઊંડાઈ 24 ઇંચ (2 ફૂટ) હોય છે."
+            if is_kitchen else
+            ("• *કબાટ માપણી*: સ્ટાન્ડર્ડ કબાટની ઊંડાઈ 24 ઇંચ (2 ફૂટ) હોય છે જેથી હેંગર સરળતાથી રહી શકે. ઊંચાઈ સામાન્ય રીતે 7 થી 9 ફૂટ હોય છે."
+             if is_wardrobe else
+             "• *ઊંડાઈ અને ક્લીયરન્સ*: ફર્નિચર મુક્યા પછી રૂમમાં ચાલવાની અને દરવાજા ખુલવાની જગ્યા ધ્યાને રાખો.")
+        )
+        return (
+            "માપ લેવું એકદમ સરળ છે, સાદી મેઝરિંગ ટેપથી તમે 5 મિનિટમાં માપી શકો છો: 📏✨\n\n"
+            "1. *દીવાલની લંબાઈ & પહોળાઈ*: એક ખૂણાથી બીજા ખૂણા સુધી દીવાલની પહોળાઈ માપો (ફૂટ અથવા ઇંચમાં).\n"
+            "2. *ઊંચાઈ*: ફ્લોરથી છત (સીલિંગ) સુધીની ઊંચાઈ માપો (સામાન્ય રીતે 9 થી 10 ફૂટ હોય છે).\n"
+            f"3. {specific_point}\n"
+            "4. *સ્વિચબોર્ડ અને બારી*: દીવાલ પર આવતા ઇલેક્ટ્રિક બોર્ડ કે બારીની જગ્યા ધ્યાનમાં રાખો.\n\n"
+            "💡 *મહત્વની નોંધ*: તમારે મિલીમીટરની ચિંતા કરવાની બિલકુલ જરૂર નથી! પ્રાથમિક અંદાજ માટે આશરે માપ (જેમ કે 10x8 ફૂટ કે 6x4 ફૂટ) પણ કાફી છે.\n\n"
+            "જ્યારે અમારી માસ્ટર કારીગર ટીમ અમદાવાદમાં તમારા ઘરે આવશે, ત્યારે અમે *લેઝર ટેપથી મિલીમીટર-લેવલનું ચોક્કસ માપ* જાતે જ લઈ લઈશું! 📐🪵\n\n"
+            "શું તમે તમારી દીવાલનું અંદાજિત માપ જણાવવા માંગો છો, કે અમે રૂબરૂ આવીને માપી લઈએ? 😊"
+        )
+    elif lang == "hi":
+        specific_point = (
+            "• *किचन नाप*: सिंक, पानी के पाइप और गैस पाइपलाइन की जगह ध्यान में रखें। प्लेटफॉर्म की गहराई आमतौर पर 24 इंच (2 फीट) होती है।"
+            if is_kitchen else
+            ("• *अलमारी/वार्डरोब नाप*: वार्डरोब की स्टैंडर्ड गहराई 24 इंच (2 फीट) होती है ताकि कपड़े आसानी से हैंग हो सकें। ऊंचाई आमतौर पर 7 से 9 फीट होती है।"
+             if is_wardrobe else
+             "• *गहराई और जगह*: फर्नीचर रखने के बाद कमरे में चलने और दरवाजे पूरी तरह खुलने की जगह का ध्यान रखें।")
+        )
+        return (
+            "नाप लेना बहुत आसान है, साधारण इंची टेप (measuring tape) से आप 5 मिनट में ले सकते हैं: 📏✨\n\n"
+            "1. *दीवार की लंबाई व चौड़ाई*: एक कोने से दूसरे कोने तक दीवार की कुल चौड़ाई नापें (फीट या इंच में)।\n"
+            "2. *ऊंचाई*: फर्श से छत (सीलिंग) तक की कुल ऊंचाई नापें (आमतौर पर 9 से 10 फीट होती है)।\n"
+            f"3. {specific_point}\n"
+            "4. *स्विचबोर्ड और खिड़की*: दीवार पर लगे बिजली के बोर्ड या खिड़की की जगह नोट कर लें।\n\n"
+            "💡 *ज़रूरी बात*: आपको मिलीमीटर या इंच की गहराई की चिंता करने की बिल्कुल ज़रूरत नहीं है! शुरुआती कोटेशन के लिए अंदाज़न नाप (जैसे 10x8 फीट या 6x4 फीट) भी काफी है।\n\n"
+            "जब हमारी मास्टर कारीगर टीम अहमदाबाद में आपके घर आएगी, तब हम *लेज़र टेप से मिलीमीटर-टू-मिलीमीटर सटीक नाप* खुद ले लेंगे! 📐🪵\n\n"
+            "क्या आप दीवार का अंदाज़न नाप बताना चाहेंगे, या हम खुद आकर नाप ले लें? 😊"
+        )
+    specific_point = (
+        "• *Kitchen Dimensions*: Note the water inlet/drain pipes and gas line location. Standard counter depth is 24 inches (2 feet)."
+        if is_kitchen else
+        ("• *Wardrobe Dimensions*: Standard wardrobe depth is 24 inches (2 ft) for smooth hanger clearance, with heights typically between 7 to 9 feet."
+         if is_wardrobe else
+         "• *Depth & Clearances*: Ensure adequate walking clearance and unhindered door/window swings around the furniture.")
+    )
+    return (
+        "Taking measurements is simple and takes just 5 minutes with a standard tape: 📏✨\n\n"
+        "1. *Wall Width / Length*: Measure corner to corner along the wall where the furniture will go (in feet or inches).\n"
+        "2. *Ceiling Height*: Measure from finished floor level to ceiling (typically 9 to 10 feet in most Ahmedabad homes).\n"
+        f"3. {specific_point}\n"
+        "4. *Obstructions*: Note any switchboards, skirting tiles, or window sills along that wall.\n\n"
+        "💡 *Craftsman Tip*: Don't worry about exact millimeters! A rough dimension (such as 10x8 ft or 6x4 ft) is plenty for us to prepare an accurate preliminary budget guide.\n\n"
+        "When our master artisan team visits your home, we take *laser-calibrated measurements down to the millimeter* free of charge! 📐🪵\n\n"
+        "Would you like to share your rough wall size, or shall we arrange a visit where we measure everything for you? 😊"
+    )
+
+
 def get_price_and_timeline_estimate(
     project_type: Optional[str],
     dimensions: Optional[str],
@@ -175,25 +486,55 @@ def get_price_and_timeline_estimate(
                 price = "₹35,000 – ₹55,000 (5-seater 3+1+1 wooden sofa set in solid Teak/Sheesham)"
                 timeline = "12 to 16 working days"
     elif "kitchen" in p_type or "રસોઈ" in p_type or "रसोई" in p_type:
-        if lang == "gu":
-            price = "₹1,40,000 – ₹2,20,000 (આશરે ₹1,500 – ₹2,200/ચોરસ ફૂટ IS 710 BWP મરીન પ્લાય અને જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ સાથે)"
-            timeline = "14 થી 18 કામકાજના દિવસો (વર્કશોપમાં મશીન ક્રાફ્ટિંગ) + 2 થી 3 દિવસ સાઇટ પર ફિટિંગ"
-        elif lang == "hi":
-            price = "₹1,40,000 – ₹2,20,000 (लगभग ₹1,500 – ₹2,200/स्क्वायर फीट IS 710 BWP मरीन प्लाई और जर्मन सॉफ्ट-क्लोज़ फिटिंग्स सहित)"
-            timeline = "14 से 18 कार्य दिवस (वर्कशॉप में प्रिसिजन क्राफ्टिंग) + 2 से 3 दिन साइट पर असेंबली"
+        dim_info = parse_dimension_details(dimensions) if dimensions else {}
+        sqft = dim_info.get("sqft")
+        if sqft and sqft > 0:
+            low = int(round(sqft * 1500))
+            high = int(round(sqft * 2200))
+            if lang == "gu":
+                price = f"₹{low:,} – ₹{high:,} (આશરે ₹1,500 – ₹2,200/ચોરસ ફૂટ IS 710 BWP મરીન પ્લાય અને જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ સાથે, {int(sqft)} ચોરસ ફૂટ માટે)"
+                timeline = "14 થી 18 કામકાજના દિવસો (વર્કશોપમાં મશીન ક્રાફ્ટિંગ) + 2 થી 3 દિવસ સાઇટ પર ફિટિંગ"
+            elif lang == "hi":
+                price = f"₹{low:,} – ₹{high:,} (लगभग ₹1,500 – ₹2,200/स्क्वायर फीट IS 710 BWP मरीन प्लाई और जर्मन सॉफ्ट-क्लोज़ फिटिंग्स सहित {int(sqft)} स्क्वायर फीट के लिए)"
+                timeline = "14 से 18 कार्य दिवस (वर्कशॉप में प्रिसिजन क्राफ्टिंग) + 2 से 3 दिन साइट पर असेंबली"
+            else:
+                price = f"₹{low:,} – ₹{high:,} (approx. ₹1,500 – ₹2,200/sq.ft in IS 710 BWP Marine Ply with soft-close German fittings for {int(sqft)} sq.ft)"
+                timeline = "14 to 18 working days (precision machine crafting in workshop) + 2 to 3 days on-site assembly"
         else:
-            price = "₹1,40,000 – ₹2,20,000 (approx. ₹1,500 – ₹2,200/sq.ft in IS 710 BWP Marine Ply with soft-close German fittings)"
-            timeline = "14 to 18 working days (precision machine crafting in workshop) + 2 to 3 days on-site assembly"
+            if lang == "gu":
+                price = "₹1,40,000 – ₹2,20,000 (આશરે ₹1,500 – ₹2,200/ચોરસ ફૂટ IS 710 BWP મરીન પ્લાય અને જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ સાથે)"
+                timeline = "14 થી 18 કામકાજના દિવસો (વર્કશોપમાં મશીન ક્રાફ્ટિંગ) + 2 થી 3 દિવસ સાઇટ પર ફિટિંગ"
+            elif lang == "hi":
+                price = "₹1,40,000 – ₹2,20,000 (लगभग ₹1,500 – ₹2,200/स्क्वायर फीट IS 710 BWP मरीन प्लाई और जर्मन सॉफ्ट-क्लोज़ फिटिंग्स सहित)"
+                timeline = "14 से 18 कार्य दिवस (वर्कशॉप में प्रिसिजन क्राफ्टिंग) + 2 से 3 दिन साइट पर असेंबली"
+            else:
+                price = "₹1,40,000 – ₹2,20,000 (approx. ₹1,500 – ₹2,200/sq.ft in IS 710 BWP Marine Ply with soft-close German fittings)"
+                timeline = "14 to 18 working days (precision machine crafting in workshop) + 2 to 3 days on-site assembly"
     elif "wardrobe" in p_type or "cupboard" in p_type or "closet" in p_type or "કબાટ" in p_type or "अलमारी" in p_type:
-        if lang == "gu":
-            price = "₹95,000 – ₹1,50,000 (આશરે ₹1,200 – ₹1,800/ચોરસ ફૂટ 1mm લેમિનેટ અથવા PU પોલિશ મુજબ)"
-            timeline = "12 થી 15 કામકાજના દિવસો વર્કશોપ ફેબ્રિકેશન + 2 દિવસ સાઇટ ફિટિંગ"
-        elif lang == "hi":
-            price = "₹95,000 – ₹1,50,000 (लगभग ₹1,200 – ₹1,800/स्क्वायर फीट 1mm लैमिनेट अथवा PU पॉलिश के अनुसार)"
-            timeline = "12 से 15 कार्य दिवस वर्कशॉप निर्माण + 2 दिन साइट इंस्टॉलेशन"
+        dim_info = parse_dimension_details(dimensions) if dimensions else {}
+        sqft = dim_info.get("sqft")
+        if sqft and sqft > 0:
+            low = int(round(sqft * 1200))
+            high = int(round(sqft * 1800))
+            if lang == "gu":
+                price = f"₹{low:,} – ₹{high:,} (આશરે ₹1,200 – ₹1,800/ચોરસ ફૂટ 1mm લેમિનેટ અથવા PU પોલિશ મુજબ, {int(sqft)} ચોરસ ફૂટ માટે)"
+                timeline = "12 થી 15 કામકાજના દિવસો વર્કશોપ ફેબ્રિકેશન + 2 દિવસ સાઇટ ફિટિંગ"
+            elif lang == "hi":
+                price = f"₹{low:,} – ₹{high:,} (लगभग ₹1,200 – ₹1,800/स्क्वायर फीट 1mm लैमिनेट अथवा PU पॉलिश के अनुसार {int(sqft)} स्क्वायर फीट के लिए)"
+                timeline = "12 से 15 कार्य दिवस वर्कशॉप निर्माण + 2 दिन साइट इंस्टॉलेशन"
+            else:
+                price = f"₹{low:,} – ₹{high:,} (approx. ₹1,200 – ₹1,800/sq.ft depending on 1mm laminate vs PU polish for {int(sqft)} sq.ft)"
+                timeline = "12 to 15 working days workshop fabrication + 2 days on-site installation"
         else:
-            price = "₹95,000 – ₹1,50,000 (approx. ₹1,200 – ₹1,800/sq.ft depending on 1mm laminate vs PU polish & internal organizers)"
-            timeline = "12 to 15 working days workshop fabrication + 2 days on-site installation"
+            if lang == "gu":
+                price = "₹95,000 – ₹1,50,000 (આશરે ₹1,200 – ₹1,800/ચોરસ ફૂટ 1mm લેમિનેટ અથવા PU પોલિશ મુજબ)"
+                timeline = "12 થી 15 કામકાજના દિવસો વર્કશોપ ફેબ્રિકેશન + 2 દિવસ સાઇટ ફિટિંગ"
+            elif lang == "hi":
+                price = "₹95,000 – ₹1,50,000 (लगभग ₹1,200 – ₹1,800/स्क्वायर फीट 1mm लैमिनेट अथवा PU पॉलिश के अनुसार)"
+                timeline = "12 से 15 कार्य दिवस वर्कशॉप निर्माण + 2 दिन साइट इंस्टॉलेशन"
+            else:
+                price = "₹95,000 – ₹1,50,000 (approx. ₹1,200 – ₹1,800/sq.ft depending on 1mm laminate vs PU polish & internal organizers)"
+                timeline = "12 to 15 working days workshop fabrication + 2 days on-site installation"
     elif any(k in p_type for k in ["chair", "chairs", "ખુરશી", "કુર્સી", "कुर्सी"]):
         if lang == "gu":
             price = "₹3,500 – ₹6,500 પ્રતિ ખુરશી (સોલિડ સાગવાન/શીશમ લાકડું, 40D હાઈ-ડેન્સિટી કુશન અને 4-કોટ PU પોલિશ)"
@@ -277,66 +618,6 @@ def get_price_and_timeline_estimate(
             timeline = "12 to 18 working days"
 
     return price, timeline
-
-
-def parse_dimension_details(dim_str: Optional[str], text_lower: str = "") -> Dict[str, Any]:
-    """Parse length, width, area (sqft), seats, or unit counts dynamically."""
-    res: Dict[str, Any] = {
-        "length": None,
-        "width": None,
-        "sqft": None,
-        "unit": "ft",
-        "seats": None,
-        "quantity": 1,
-        "raw": dim_str or "",
-    }
-    target = f"{dim_str or ''} {text_lower}"
-
-    # Check quantity like '2 khidkhi', '2 windows'
-    q_match = re.search(r"(\d+)\s*(?:khidkhi|khidki|windows?|doors?|chairs?|beds?|palang|पलंग|પલંગ|khurshi|kursi|कुर्सी|ખુરશી|ખુરશીઓ|कुर्सियां|kabaat|बारी|બારી|खिड़की|દરવાજા)", target)
-    if q_match:
-        res["quantity"] = int(q_match.group(1))
-
-    # Parse rectangular dimensions (e.g. 10*20, 10x20, 10 by 20, 10 ft by 8 ft, 12x9, 4x4, 10×10)
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*(\d+(?:\.\d+)?)", target)
-    if match:
-        l = float(match.group(1))
-        w = float(match.group(2))
-        res["length"] = l
-        res["width"] = w
-        # Check if inches
-        if "inch" in target:
-            res["sqft"] = round((l * w) / 144.0, 1)
-            res["unit"] = "inch"
-        else:
-            res["sqft"] = round(l * w, 1)
-            res["unit"] = "ft"
-        return res
-
-    # Single square feet (e.g. 100 sqft, 120 sq.ft)
-    sqft_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b", target)
-    if sqft_m:
-        val = float(sqft_m.group(1))
-        res["sqft"] = round(val, 1)
-        return res
-
-    # Seater / sofa count (e.g. '3 seater', '3 sofa', '5 seater', '3 seat', '3-seater')
-    s_match = re.search(r"(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|સીટર|सीटर|સોફા|सोफा|ખુરશી|कुर्सी)", target)
-    if s_match:
-        res["seats"] = int(s_match.group(1))
-        return res
-
-    # King / Queen beds
-    if "king" in target:
-        res["sqft"] = 39.0  # 6.5 x 6 ft
-        res["length"] = 6.5
-        res["width"] = 6.0
-    elif "queen" in target:
-        res["sqft"] = 32.5  # 6.5 x 5 ft
-        res["length"] = 6.5
-        res["width"] = 5.0
-
-    return res
 
 
 def calculate_turnkey_quote(
@@ -581,6 +862,264 @@ def calculate_turnkey_quote(
     }
 
 
+def format_multi_dimension_comparison(
+    options: List[Dict[str, Any]],
+    project_type: Optional[str],
+    lang: str,
+    name_title: str,
+    closing: str,
+    session_preferred_materials: Optional[List[str]] = None,
+    text_lower: str = "",
+    session: Optional[Any] = None,
+) -> str:
+    """Generate side-by-side pricing, consultative recommendation, and room guidance for multiple dimensions."""
+    if session is not None:
+        session.comparison_options = options
+
+    p_type = project_type or "Custom Wardrobe"
+    opt1 = options[0]
+    opt2 = options[1]
+
+    quote1 = calculate_turnkey_quote(p_type, opt1, lang)
+    quote2 = calculate_turnkey_quote(p_type, opt2, lang)
+
+    sqft1 = int(quote1.get("sqft", opt1.get("sqft", 0)))
+    sqft2 = int(quote2.get("sqft", opt2.get("sqft", 0)))
+
+    smaller_opt, larger_opt = (opt1, opt2) if sqft1 <= sqft2 else (opt2, opt1)
+    smaller_quote, larger_quote = (quote1, quote2) if sqft1 <= sqft2 else (quote2, quote1)
+    smaller_sqft, larger_sqft = (sqft1, sqft2) if sqft1 <= sqft2 else (sqft2, sqft1)
+
+    pref_mats = session_preferred_materials or []
+    is_teak = any("teak" in m.lower() or "sagwan" in m.lower() for m in pref_mats) or any(k in text_lower for k in ["teak", "sagwan", "sag", "સાગ", "સાંગવાન", "सागवान"])
+    is_kitchen = quote1.get("type") == "kitchen" or "kitchen" in p_type.lower()
+    timeline = quote2.get("timeline", "14 to 18 working days")
+
+    l1 = int(opt1.get("length") or 0)
+    w1 = int(opt1.get("width") or 0)
+    l2 = int(opt2.get("length") or 0)
+    w2 = int(opt2.get("width") or 0)
+
+    dim1_str_en = f"{l1} ft (Height) × {w1} ft (Width) [Standard 2 ft Depth]" if (l1 and w1) else f"{opt1['raw']}"
+    dim2_str_en = f"{l2} ft (Height) × {w2} ft (Width) [Standard 2 ft Depth]" if (l2 and w2) else f"{opt2['raw']}"
+    dim1_str_hi = f"{l1} फीट (ऊंचाई) × {w1} फीट (चौड़ाई) [2 फीट गहराई]" if (l1 and w1) else f"{opt1['raw']}"
+    dim2_str_hi = f"{l2} फीट (ऊंचाई) × {w2} फीट (चौड़ाई) [2 फीट गहराई]" if (l2 and w2) else f"{opt2['raw']}"
+    dim1_str_gu = f"{l1} ફૂટ (ઊંચાઈ) × {w1} ફૂટ (પહોળાઈ) [2 ફૂટ ઊંડાઈ]" if (l1 and w1) else f"{opt1['raw']}"
+    dim2_str_gu = f"{l2} ફૂટ (ઊંચાઈ) × {w2} ફૂટ (પહોળાઈ) [2 ફૂટ ઊંડાઈ]" if (l2 and w2) else f"{opt2['raw']}"
+
+    if is_kitchen:
+        diff_val = abs(quote2["total"] - quote1["total"])
+        rate_k = quote1.get("rate", 1850)
+        if lang == "gu":
+            opt1_block = f"• *{opt1['raw']} ({sqft1} ચોરસ ફૂટ)*:\n  - માપ: {dim1_str_gu}\n  - ટર્ન-કી અંદાજ: {sqft1} ચોરસ ફૂટ × ₹{rate_k} = *₹{quote1['total']:,} નેટ* (આશરે ₹{rate_k}/ચોરસ ફૂટ)"
+            opt2_block = f"• *{opt2['raw']} ({sqft2} ચોરસ ફૂટ)*:\n  - માપ: {dim2_str_gu}\n  - ટર્ન-કી અંદાજ: {sqft2} ચોરસ ફૂટ × ₹{rate_k} = *₹{quote2['total']:,} નેટ* (આશરે ₹{rate_k}/ચોરસ ફૂટ)"
+            opt_select = (
+                f"👉 *આગળ વધવા માટે વિકલ્પ પસંદ કરો:*\n"
+                f"🔘 [1] વિકલ્પ 1 પસંદ કરો: {opt1['raw']} ({sqft1} ચોરસ ફૂટ • ₹{quote1['total']:,})\n"
+                f"🔘 [2] વિકલ્પ 2 પસંદ કરો: {opt2['raw']} ({sqft2} ચોરસ ફૂટ • ₹{quote2['total']:,})\n"
+                f"🔘 [3] ફ્રી લેસર માપણી વિઝિટ બુક કરો"
+            )
+        elif lang == "hi":
+            opt1_block = f"• *{opt1['raw']} ({sqft1} स्क्वायर फीट)*:\n  - नाप: {dim1_str_hi}\n  - टर्न-की कोटेशन: {sqft1} sq.ft × ₹{rate_k} = *₹{quote1['total']:,} नेट* (लगभग ₹{rate_k}/स्क्वायर फीट)"
+            opt2_block = f"• *{opt2['raw']} ({sqft2} स्क्वायर फीट)*:\n  - नाप: {dim2_str_hi}\n  - टर्न-की कोटेशन: {sqft2} sq.ft × ₹{rate_k} = *₹{quote2['total']:,} नेट* (लगभग ₹{rate_k}/स्क्वायर फीट)"
+            opt_select = (
+                f"👉 *आगे बढ़ने के लिए विकल्प चुनें:*\n"
+                f"🔘 [1] विकल्प 1 चुनें: {opt1['raw']} ({sqft1} sq.ft • ₹{quote1['total']:,})\n"
+                f"🔘 [2] विकल्प 2 चुनें: {opt2['raw']} ({sqft2} sq.ft • ₹{quote2['total']:,})\n"
+                f"🔘 [3] फ्री लेज़र नाप विज़िट बुक करें"
+            )
+        else:
+            opt1_block = f"• *{opt1['raw']} ({sqft1} sq.ft.)*:\n  - Dimensions: {dim1_str_en}\n  - Turnkey calculation: {sqft1} sq.ft × ₹{rate_k} = *₹{quote1['total']:,} net* (around ₹{rate_k}/sq.ft)"
+            opt2_block = f"• *{opt2['raw']} ({sqft2} sq.ft.)*:\n  - Dimensions: {dim2_str_en}\n  - Turnkey calculation: {sqft2} sq.ft × ₹{rate_k} = *₹{quote2['total']:,} net* (around ₹{rate_k}/sq.ft)"
+            opt_select = (
+                f"👉 *Select your preferred option:*\n"
+                f"🔘 [1] Choose Option 1: {opt1['raw']} ({sqft1} sq.ft • ₹{quote1['total']:,})\n"
+                f"🔘 [2] Choose Option 2: {opt2['raw']} ({sqft2} sq.ft • ₹{quote2['total']:,})\n"
+                f"🔘 [3] Book Free 15-Minute Laser Measurement Visit"
+            )
+    elif is_teak:
+        tot_t1 = quote1.get("total_teak", int(round(sqft1 * 2400)))
+        tot_t2 = quote2.get("total_teak", int(round(sqft2 * 2400)))
+        diff_val = abs(tot_t2 - tot_t1)
+        if lang == "gu":
+            opt1_block = (
+                f"• *{opt1['raw']} ({sqft1} ચોરસ ફૂટ - સોલિડ સાગ)*:\n"
+                f"  - માપ: {dim1_str_gu}\n"
+                f"  - સોલિડ સાગ: {sqft1} ચોરસ ફૂટ × ₹2400 = *₹{tot_t1:,} નેટ* (આશરે ₹2400/ચોરસ ફૂટ)\n"
+                f"  - *(અથવા લેમિનેટમાં: ₹{quote1['total_lam']:,} નેટ)*"
+            )
+            opt2_block = (
+                f"• *{opt2['raw']} ({sqft2} ચોરસ ફૂટ - સોલિડ સાગ)*:\n"
+                f"  - માપ: {dim2_str_gu}\n"
+                f"  - સોલિડ સાગ: {sqft2} ચોરસ ફૂટ × ₹2400 = *₹{tot_t2:,} નેટ* (આશરે ₹2400/ચોરસ ફૂટ)\n"
+                f"  - *(અથવા લેમિનેટમાં: ₹{quote2['total_lam']:,} નેટ)*"
+            )
+            opt_select = (
+                f"👉 *આગળ વધવા માટે વિકલ્પ પસંદ કરો:*\n"
+                f"🔘 [1] વિકલ્પ 1 પસંદ કરો: {opt1['raw']} ({sqft1} ચોરસ ફૂટ • ₹{quote1['total_lam']:,})\n"
+                f"🔘 [2] વિકલ્પ 2 પસંદ કરો: {opt2['raw']} ({sqft2} ચોરસ ફૂટ • ₹{quote2['total_lam']:,})\n"
+                f"🔘 [3] ફ્રી લેસર માપણી વિઝિટ બુક કરો"
+            )
+        elif lang == "hi":
+            opt1_block = (
+                f"• *{opt1['raw']} ({sqft1} स्क्वायर फीट - सॉलिड सागवान)*:\n"
+                f"  - नाप: {dim1_str_hi}\n"
+                f"  - सॉलिड सागवान: {sqft1} sq.ft × ₹2400 = *₹{tot_t1:,} नेट* (लगभग ₹2400/स्क्वायर फीट)\n"
+                f"  - *(अथवा लैमिनेट में: ₹{quote1['total_lam']:,} नेट)*"
+            )
+            opt2_block = (
+                f"• *{opt2['raw']} ({sqft2} स्क्वायर फीट - सॉलिड सागवान)*:\n"
+                f"  - नाप: {dim2_str_hi}\n"
+                f"  - सॉलिड सागवान: {sqft2} sq.ft × ₹2400 = *₹{tot_t2:,} नेट* (लगभग ₹2400/स्क्वायर फीट)\n"
+                f"  - *(अथवा लैमिनेट में: ₹{quote2['total_lam']:,} नेट)*"
+            )
+            opt_select = (
+                f"👉 *आगे बढ़ने के लिए विकल्प चुनें:*\n"
+                f"🔘 [1] विकल्प 1 चुनें: {opt1['raw']} ({sqft1} sq.ft • ₹{quote1['total_lam']:,})\n"
+                f"🔘 [2] विकल्प 2 चुनें: {opt2['raw']} ({sqft2} sq.ft • ₹{quote2['total_lam']:,})\n"
+                f"🔘 [3] फ्री लेज़र नाप विज़िट बुक करें"
+            )
+        else:
+            opt1_block = (
+                f"• *{opt1['raw']} ({sqft1} sq.ft. - Solid Teak)*:\n"
+                f"  - Dimensions: {dim1_str_en}\n"
+                f"  - Solid Teak: {sqft1} sq.ft × ₹2400 = *₹{tot_t1:,} net* (around ₹2400/sq.ft)\n"
+                f"  - *(Or in Laminate: ₹{quote1['total_lam']:,} net)*"
+            )
+            opt2_block = (
+                f"• *{opt2['raw']} ({sqft2} sq.ft. - Solid Teak)*:\n"
+                f"  - Dimensions: {dim2_str_en}\n"
+                f"  - Solid Teak: {sqft2} sq.ft × ₹2400 = *₹{tot_t2:,} net* (around ₹2400/sq.ft)\n"
+                f"  - *(Or in Laminate: ₹{quote2['total_lam']:,} net)*"
+            )
+            opt_select = (
+                f"👉 *Select your preferred option:*\n"
+                f"🔘 [1] Choose Option 1: {opt1['raw']} ({sqft1} sq.ft • ₹{quote1['total_lam']:,})\n"
+                f"🔘 [2] Choose Option 2: {opt2['raw']} ({sqft2} sq.ft • ₹{quote2['total_lam']:,})\n"
+                f"🔘 [3] Book Free 15-Minute Laser Measurement Visit"
+            )
+    else:
+        tot1_lam = quote1.get("total_lam") or quote1.get("total", 0)
+        tot2_lam = quote2.get("total_lam") or quote2.get("total", 0)
+        tot1_pu = quote1.get("total_pu") or int(round(tot1_lam * 1.27))
+        tot2_pu = quote2.get("total_pu") or int(round(tot2_lam * 1.27))
+        rate1_lam = quote1.get("rate_lam") or 1380
+        rate2_lam = quote2.get("rate_lam") or 1380
+        rate1_pu = quote1.get("rate_pu") or 1750
+        rate2_pu = quote2.get("rate_pu") or 1750
+        diff_val = abs(tot2_lam - tot1_lam)
+
+        if lang == "gu":
+            opt1_block = (
+                f"• *વિકલ્પ 1: {opt1['raw']} ({sqft1} ચોરસ ફૂટ)*:\n"
+                f"  - માપ: {dim1_str_gu}\n"
+                f"  - 1mm એન્ટી-સ્ક્રેચ લેમિનેટ: {sqft1} ચોરસ ફૂટ × ₹{rate1_lam} = કુલ ખર્ચ આશરે *₹{tot1_lam:,}* થશે (આશરે ₹{rate1_lam}/ચોરસ ફૂટ)\n"
+                f"  - પ્રીમિયમ 4-કોટ PU પોલિશ: {sqft1} ચોરસ ફૂટ × ₹{rate1_pu} = આશરે *₹{tot1_pu:,}* થશે (આશરે ₹{rate1_pu}/ચોરસ ફૂટ)"
+            )
+            opt2_block = (
+                f"• *વિકલ્પ 2: {opt2['raw']} ({sqft2} ચોરસ ફૂટ)*:\n"
+                f"  - માપ: {dim2_str_gu}\n"
+                f"  - 1mm એન્ટી-સ્ક્રેચ લેમિનેટ: {sqft2} ચોરસ ફૂટ × ₹{rate2_lam} = કુલ ખર્ચ આશરે *₹{tot2_lam:,}* થશે (આશરે ₹{rate2_lam}/ચોરસ ફૂટ)\n"
+                f"  - પ્રીમિયમ 4-કોટ PU પોલિશ: {sqft2} ચોરસ ફૂટ × ₹{rate2_pu} = આશરે *₹{tot2_pu:,}* થશે (આશરે ₹{rate2_pu}/ચોરસ ફૂટ)"
+            )
+            opt_select = (
+                f"👉 *આગળ વધવા માટે વિકલ્પ પસંદ કરો:*\n"
+                f"🔘 [1] વિકલ્પ 1 પસંદ કરો: {opt1['raw']} ({sqft1} ચોરસ ફૂટ • ₹{tot1_lam:,})\n"
+                f"🔘 [2] વિકલ્પ 2 પસંદ કરો: {opt2['raw']} ({sqft2} ચોરસ ફૂટ • ₹{tot2_lam:,})\n"
+                f"🔘 [3] ફ્રી લેસર માપણી વિઝિટ બુક કરો"
+            )
+        elif lang == "hi":
+            opt1_block = (
+                f"• *विकल्प 1: {opt1['raw']} ({sqft1} स्क्वायर फीट)*:\n"
+                f"  - नाप: {dim1_str_hi}\n"
+                f"  - 1mm एंटी-स्क्रैच लैमिनेट: {sqft1} sq.ft × ₹{rate1_lam} = कुल खर्च लगभग *₹{tot1_lam:,}* आएगा (लगभग ₹{rate1_lam}/स्क्वायर फीट)\n"
+                f"  - प्रीमियम 4-कोट PU पॉलिश: {sqft1} sq.ft × ₹{rate1_pu} = लगभग *₹{tot1_pu:,}* बैठेगा (लगभग ₹{rate1_pu}/स्क्वायर फीट)"
+            )
+            opt2_block = (
+                f"• *विकल्प 2: {opt2['raw']} ({sqft2} स्क्वायर फीट)*:\n"
+                f"  - नाप: {dim2_str_hi}\n"
+                f"  - 1mm एंटी-स्क्रैच लैमिनेट: {sqft2} sq.ft × ₹{rate2_lam} = कुल खर्च लगभग *₹{tot2_lam:,}* आएगा (लगभग ₹{rate2_lam}/स्क्वायर फीट)\n"
+                f"  - प्रीमियम 4-कोट PU पॉलिश: {sqft2} sq.ft × ₹{rate2_pu} = लगभग *₹{tot2_pu:,}* बैठेगा (लगभग ₹{rate2_pu}/स्क्वायर फीट)"
+            )
+            opt_select = (
+                f"👉 *आगे बढ़ने के लिए विकल्प चुनें:*\n"
+                f"🔘 [1] विकल्प 1 चुनें: {opt1['raw']} ({sqft1} sq.ft • ₹{tot1_lam:,})\n"
+                f"🔘 [2] विकल्प 2 चुनें: {opt2['raw']} ({sqft2} sq.ft • ₹{tot2_lam:,})\n"
+                f"🔘 [3] फ्री लेज़र नाप विज़िट बुक करें"
+            )
+        else:
+            opt1_block = (
+                f"• *Option 1: {opt1['raw']} ({sqft1} sq.ft.)*:\n"
+                f"  - Dimensions: {dim1_str_en}\n"
+                f"  - In 1mm anti-scratch laminate: {sqft1} sq.ft × ₹{rate1_lam} = total cost comes to around *₹{tot1_lam:,}* net (around ₹{rate1_lam}/sq.ft)\n"
+                f"  - In premium 4-coat PU polish: {sqft1} sq.ft × ₹{rate1_pu} = it comes to around *₹{tot1_pu:,}* net (around ₹{rate1_pu}/sq.ft)"
+            )
+            opt2_block = (
+                f"• *Option 2: {opt2['raw']} ({sqft2} sq.ft.)*:\n"
+                f"  - Dimensions: {dim2_str_en}\n"
+                f"  - In 1mm anti-scratch laminate: {sqft2} sq.ft × ₹{rate2_lam} = total cost comes to around *₹{tot2_lam:,}* net (around ₹{rate2_lam}/sq.ft)\n"
+                f"  - In premium 4-coat PU polish: {sqft2} sq.ft × ₹{rate2_pu} = it comes to around *₹{tot2_pu:,}* net (around ₹{rate2_pu}/sq.ft)"
+            )
+            opt_select = (
+                f"👉 *Select your preferred option:*\n"
+                f"🔘 [1] Choose Option 1: {opt1['raw']} ({sqft1} sq.ft • ₹{tot1_lam:,})\n"
+                f"🔘 [2] Choose Option 2: {opt2['raw']} ({sqft2} sq.ft • ₹{tot2_lam:,})\n"
+                f"🔘 [3] Book Free 15-Minute Laser Measurement Visit"
+            )
+
+    if lang == "gu":
+        consult_text = (
+            f"💡 *તમારા માટે કયું શ્રેષ્ઠ રહેશે?*\n"
+            f"- *{smaller_opt['raw']} ({smaller_sqft} ચોરસ ફૂટ)*: બજેટ-ફ્રેન્ડલી છે (₹{diff_val:,} ની બચત) અને કોમ્પેક્ટ રૂમ, ગેસ્ટ રૂમ કે નાના ખૂણા માટે શ્રેષ્ઠ છે જેથી રૂમમાં મોકળાશ રહે.\n"
+            f"- *{larger_opt['raw']} ({larger_sqft} ચોરસ ફૂટ)*: માસ્ટર બેડરૂમ માટે ફૂલ સ્ટોરેજ પૂરું પાડે છે જેમાં ડબલ હેંગિંગ, લોકર્સ, ડ્રોઅર્સ અને લોફ્ટ બધું સમાઈ જાય છે જેથી વધારાના કબાટની જરૂર ન પડે.\n"
+            f"👉 *કારીગરની સલાહ*: જો દીવાલ પર જગ્યા અનુકૂળ હોય તો *{larger_opt['raw']}* લાંબા ગાળે સૌથી વધુ ઉપયોગી અને ફાયદાકારક સાબિત થશે!"
+        )
+        return (
+            f"માપ મળી ગયું, {name_title}! બંને સાઇઝ (*{opt1['raw']}* અને *{opt2['raw']}*) નો સરખામણી સાથેનો ચોક્કસ અંદાજ: 🪵✨\n\n"
+            f"18mm IS 710 વોટરપ્રૂફ મરીન પ્લાય અને હેટીચ જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ સાથે:\n\n"
+            f"{opt1_block}\n\n"
+            f"{opt2_block}\n\n"
+            f"{consult_text}\n\n"
+            f"આમાં 100% મટિરિયલ, ફિટિંગ્સ, વર્કશોપ મશીનિંગ, ટ્રાન્સપોર્ટ અને સાઇટ ઇન્સ્ટોલેશન સામેલ છે, કોઈ વધારાનો ખર્ચ નથી. વર્કશોપમાં {timeline} લાગે છે.\n\n"
+            f"{opt_select}\n\n"
+            f"{closing}"
+        )
+    elif lang == "hi":
+        consult_text = (
+            f"💡 *आपके लिए कौन सा बेहतर रहेगा?*\n"
+            f"- *{smaller_opt['raw']} ({smaller_sqft} स्क्वायर फीट)*: बजट-अनुकूल है (₹{diff_val:,} की बचत) और छोटे बेडरूम/गेस्ट रूम के लिए बेहतरीन है ताकि चलने-फिरने की जगह खुली रहे।\n"
+            f"- *{larger_opt['raw']} ({larger_sqft} स्क्वायर फीट)*: मास्टर बेडरूम के लिए फुल स्टोरेज प्रदान करता है जिसमें डबल हैंगिंग, लॉकर दराज और ऊपरी लॉफ्ट सब एक ही जगह समा जाता है।\n"
+            f"👉 *कारीगर की सलाह*: यदि दीवार पर पर्याप्त जगह है तो *{larger_opt['raw']}* लंबे समय के लिए सबसे उपयोगी और वैल्यू-फॉर-मनी रहेगा!"
+        )
+        return (
+            f"नाप समझ आ गया, {name_title}! दोनों साइज़ (*{opt1['raw']}* और *{opt2['raw']}*) का तुलनात्मक कोटेशन और विश्लेषण: 🪵✨\n\n"
+            f"18mm IS 710 वाटरप्रूफ मरीन प्लाई और हेटिच जर्मन सॉफ्ट-क्लोज़ फिटिंग्स के साथ:\n\n"
+            f"{opt1_block}\n\n"
+            f"{opt2_block}\n\n"
+            f"{consult_text}\n\n"
+            f"इसमें पूरा रॉ मटेरियल, जर्मन हार्डवेयर, वर्कशॉप कारपेंट्री, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है, अलग से कोई खर्च नहीं लगेगा। वर्कशॉप में {timeline} लगते हैं।\n\n"
+            f"{opt_select}\n\n"
+            f"{closing}"
+        )
+    else:
+        consult_text = (
+            f"💡 *Which is best for you?*\n"
+            f"- *{smaller_opt['raw']} ({smaller_sqft} sq.ft.)*: Budget-friendly (saves around ₹{diff_val:,}) and compact. Ideal for a guest room, kids' room, or single wall run where preserving open walking clearance is essential.\n"
+            f"- *{larger_opt['raw']} ({larger_sqft} sq.ft.)*: Complete full-capacity master bedroom storage with double hanging rods, lockable internal drawers, and luggage lofts so you never need separate cupboards or clutter.\n"
+            f"👉 *Master Artisan Recommendation*: If your wall run comfortably allows it without blocking walkways or door swings, *{larger_opt['raw']}* gives far superior long-term utility and everyday value!"
+        )
+        return (
+            f"Got your measurements, {name_title}! Here is a side-by-side comparison for both sizes (*{opt1['raw']}* vs *{opt2['raw']}*): 🪵✨\n\n"
+            f"In 18mm IS 710 waterproof marine ply with Hettich German soft-close fittings:\n\n"
+            f"{opt1_block}\n\n"
+            f"{opt2_block}\n\n"
+            f"{consult_text}\n\n"
+            f"This is turn-key all-inclusive of raw materials, German hardware, workshop carpentry, transport, and complete site fitting with zero hidden charges. Workshop completion takes about {timeline}.\n\n"
+            f"{opt_select}\n\n"
+            f"{closing}"
+        )
+
+
 def generate_bargaining_response(session: CustomerSession, budget: Optional[int], user_text: str) -> str:
     """Generate master craftsman negotiation, value-engineering compromise, and counter-offer."""
     p_type = (session.project_type or "woodwork").lower()
@@ -748,21 +1287,21 @@ def generate_bargaining_response(session: CustomerSession, budget: Optional[int]
     if lang == "gu":
         return (
             f"હું તમારા બજેટ{budget_mention} ને સંપૂર્ણ સમજું છું, જી! 🙏\n\n"
-            f"વર્કશોપ-ડાયરેક્ટ કારીગર તરીકે અમારા ભાવ શોરૂમ કરતાં પહેલેથી જ 25–30% ઓછા છે.\n\n"
-            f"છતાં, જો તમે માપણી વિઝિટ વખતે ફાઇનલ કરશો, તો હું *5% થી 8% કારીગર ડિસ્કાઉન્ટ* અથવા *જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ ફ્રી* કરી આપીશ! 🪵✨\n\n"
-            f"શું આ *શનિવારે સવારે 11:30 વાગ્યે* અથવા *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી મુલાકાત ગોઠવીએ? 📐"
+            f"વર્કશોપ-ડાયરેક્ટ કારીગર તરીકે અમારા ભાવ શોરૂમના કમિશન વગર પહેલેથી જ વાજબી ડાયરેક્ટ ડિસ્કાઉન્ટ (discount) દરો પર છે.\n\n"
+            f"રૂબરૂ મુલાકાત વખતે અમે સૌજન્ય (courtesy) સાથે પ્લાયવુડ શીટની સાઇઝ અને કટીંગનું વેલ્યુ-એન્જિનિયરિંગ કરીને લાકડાનો બગાડ ઝીરો કરીશું, જેથી તમારી જરૂરિયાત મુજબનું શ્રેષ્ઠ ફર્નિચર તમારા બજેટની સૌથી નજીક લાવી શકાય! 🪵✨\n\n"
+            f"શું આ *શનિવારે સવારે 11:30 વાગ્યે* અથવા *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી લેઝર માપણી મુલાકાત ગોઠવીએ? 📐"
         )
     elif lang == "hi":
         return (
             f"मैं आपके बजट{budget_mention} को पूरी तरह समझता हूँ, जी! 🙏\n\n"
-            f"वर्कशॉप-डायरेक्ट होने के कारण हमारे दाम बड़े शोरूम से 25–30% कम रहते हैं क्योंकि हमारा शोरूम का किराया नहीं होता।\n\n"
-            f"फिर भी, अगर आप हमारी नाप विज़िट के दौरान फाइनल करते हैं, तो मैं *5% से 8% कारीगर डिस्काउंट* या *जर्मन सॉफ्ट-क्लोज़ फिटिंग्स मुफ्त* लगा दूंगा! 🪵✨\n\n"
+            f"वर्कशॉप-डायरेक्ट होने के कारण हमारे दाम बिचौलियों और शोरूम कमीशन के बिना डायरेक्ट डिस्काउंट (discount) दरों पर आधारित हैं।\n\n"
+            f"नाप विज़िट के दौरान हम सौजन्य (courtesy) से प्लाईवुड शीट कटिंग और लेआउट को इस तरह ऑप्टिमाइज़ करेंगे जिससे लकड़ी की बर्बादी न हो और काम आपके बजट के सबसे करीब आ सके! 🪵✨\n\n"
             f"क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट तय कर लें? 📐"
         )
     return (
         f"I completely understand your budget{budget_mention}, Ji! 🙏\n\n"
-        f"As a workshop-direct atelier, our prices are already 25–30% lower than branded showroom stores because we don't have showroom rental overheads.\n\n"
-        f"However, if you can stretch slightly or finalize during our on-site measurement visit, I am happy to offer an *artisan courtesy discount of 5% to 8%*, or *upgrade all your fittings to German soft-close (Hettich) for free*! 🪵✨\n\n"
+        f"As a workshop-direct atelier, our pricing already reflects direct discount rates with zero showroom markups or middleman commissions.\n\n"
+        f"During our on-site measurement visit, we extend an artisan courtesy value-engineering review of the layout and sheet-cutting plan to eliminate raw material wastage, tailoring the build as closely as possible to your budget target! 🪵✨\n\n"
         f"Shall we book a quick 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* to explore the best options for your space? 📐"
     )
 
@@ -791,8 +1330,15 @@ class CustomerSession:
     locality: Optional[str] = None
     site_address: Optional[str] = None
     human_handover: bool = False
+    opted_out: bool = False
     answered_fields: Set[str] = field(default_factory=set)
     just_confirmed_booking: bool = False
+    comparison_options: List[Dict[str, Any]] = field(default_factory=list)
+    unit_confirmed: bool = False
+    dimension_unit: str = "ft"
+    interpreted_height: Optional[float] = None
+    interpreted_width: Optional[float] = None
+    calculated_area_sqft: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -1167,23 +1713,159 @@ class CarpenterAgent:
 
     def __init__(self, session_store: Optional[SessionStore] = None) -> None:
         self.sessions = session_store or SessionStore()
+        self.gemini_configured: bool = config.is_gemini_configured
+        self._api_key: str = config.GEMINI_API_KEY
+        self._model: str = config.GEMINI_MODEL or "gemini-3.5-flash-lite"
         self._client: Any = None
         self._init_gemini_client()
 
     def _init_gemini_client(self) -> None:
         """Initialize Google GenAI client if credentials are configured."""
-        if config.is_gemini_configured:
-            try:
-                from google import genai
-
-                self._client = genai.Client(api_key=config.GEMINI_API_KEY)
-                logger.info(f"Initialized Google GenAI SDK with model: {config.GEMINI_MODEL}")
-            except Exception as e:
-                logger.warning(f"Failed to initialize google-genai client: {e}. Falling back to domain engine.")
-                self._client = None
+        if self.gemini_configured and self._api_key:
+            logger.info(f"Initialized Google Gemini integration with model: {self._model}")
         else:
             logger.info("GEMINI_API_KEY not configured. Running with domain-specific Master Carpenter engine.")
-            self._client = None
+
+    def _build_system_instruction(self, session: CustomerSession, user_text: str = "") -> str:
+        """Build contextual master carpenter system prompt with live session context."""
+        ctx = [MASTER_CARPENTER_SYSTEM_PROMPT]
+
+        # 0. Strict Language Directive matching the customer's input
+        lang = detect_language(user_text) if user_text else getattr(session, "language", "en")
+        if not lang or lang == "en":
+            if any("\u0a80" <= ch <= "\u0aff" for ch in user_text):
+                lang = "gu"
+            elif any("\u0900" <= ch <= "\u097f" for ch in user_text):
+                lang = "hi"
+            else:
+                lang = "en"
+
+        ctx.insert(0, (
+            "CRITICAL WHATSAPP BREVITY REQUIREMENT:\n"
+            "- You are chatting on WhatsApp. Keep your responses SHORT, CONCISE, and under 80–120 words total!\n"
+            "- NEVER write long essays, multi-paragraph explanations, or repetitive headers.\n"
+            "- 1 short friendly sentence, 3-5 concise bullets, and 1 direct question/call-to-action."
+        ))
+
+        if lang == "gu":
+            ctx.insert(1, "CRITICAL LANGUAGE DIRECTIVE: The customer's latest message is in GUJARATI (ગુજરાતી). Reply completely and naturally in authentic GUJARATI with Gujarati script (under 90 words), addressing them warmly as 'ભાઈ / બહેન / જી'.")
+        elif lang == "hi":
+            ctx.insert(1, "CRITICAL LANGUAGE DIRECTIVE: The customer's latest message is in HINDI / HINGLISH. Reply in polite, respectful HINDI (Devanagari script or Hinglish matching their tone, under 90 words), addressing them warmly as 'जी'.")
+        else:
+            ctx.insert(1, "CRITICAL LANGUAGE DIRECTIVE: Even if previous conversation turns were in another language, the customer's LATEST message is in ENGLISH. Reply completely and exclusively in polite, professional, natural ENGLISH (under 90 words). Do NOT use Hindi or Gujarati words or script.")
+
+        ctx.append("\nCURRENT LIVE CUSTOMER & WORKSHOP CONTEXT:")
+        if session.customer_name:
+            ctx.append(f"- Customer Name: {session.customer_name} (address them respectfully as '{session.customer_name} ji / ભાઈ / બહેન')")
+        if session.locality:
+            ctx.append(f"- Customer Locality: {session.locality}, Ahmedabad")
+        if session.project_type:
+            ctx.append(f"- Identified Furniture / Project: {session.project_type}")
+        if session.dimensions:
+            ctx.append(f"- Identified Dimensions / Space: {session.dimensions}")
+        if getattr(session, "interpreted_height", None) and getattr(session, "interpreted_width", None):
+            u_status = "Confirmed" if getattr(session, "unit_confirmed", False) else "Unconfirmed (Ask user to confirm feet, inches, or mm)"
+            ctx.append(f"- Interpreted Dimensions: Height = {session.interpreted_height} {session.dimension_unit}, Width = {session.interpreted_width} {session.dimension_unit} ({u_status})")
+            if getattr(session, "calculated_area_sqft", None):
+                ctx.append(f"- Calculated Area: {session.interpreted_height} {session.dimension_unit} × {session.interpreted_width} {session.dimension_unit} = {session.calculated_area_sqft} sq. ft.")
+        if session.preferred_materials:
+            ctx.append(f"- Preferred Materials: {', '.join(session.preferred_materials)}")
+        if session.appointment_status in ("requested", "confirmed"):
+            ctx.append(f"- Site Visit Booking Status: {session.appointment_status.upper()} for slot: {session.appointment_slot or 'Upcoming'}")
+        if session.site_address:
+            ctx.append(f"- Site Address: {session.site_address}")
+
+        ctx.append(
+            "\nCRITICAL RULES FOR INITIAL / UNDERSPECIFIED CUSTOMER INQUIRIES:\n"
+            "- When a customer sends a simple or underspecified message such as 'I want to make 3 windows' or 'I need a wardrobe':\n"
+            "  1. Warmly acknowledge the requirement first.\n"
+            "  2. Ask relevant clarifying questions ONE STEP AT A TIME to understand the project.\n"
+            "  3. NEVER assume material, design, dimensions, price, delivery time, or appointment availability.\n"
+            "  4. Ask only for missing information (e.g. approximate dimensions/wall openings and preferred wood/material), one step at a time.\n"
+            "  5. Do NOT calculate quotations or push appointment booking until verified measurements and materials are provided.\n"
+        )
+
+        ctx.append(
+            "\nWORKSHOP TURNKEY SPECIFICATIONS & PRICING RULES:\n"
+            "- Carcass Plywood: Calibrated 18mm IS 710 boiling-water-proof (BWP) marine ply\n"
+            "- Hardware: Hettich German soft-close hinges and telescopic channels\n"
+            "- 1mm Anti-scratch Laminate Turnkey Rate: ~₹1,380 per sq.ft\n"
+            "- Premium 4-Coat Italian PU Polish Turnkey Rate: ~₹1,750 per sq.ft\n"
+            "- Solid CP Teak (Sagwan): ~₹2,400 per sq.ft\n"
+            "- Modular Kitchen Turnkey Rate (IS 710 + SS 304 baskets + Hettich tandem boxes): ~₹1,850 per sq.ft\n"
+            "- Solid Wood Dining Table: 6-seater ₹38,000–₹55,000, 8-seater ₹55,000–₹78,000 in solid Teak/Sheesham\n"
+            "- Wooden Sofa Set: 3-seater ₹22,000–₹35,000 with 40D high-resilience cushions\n"
+        )
+
+        ctx.append(
+            "\nCRITICAL RULES FOR MULTI-DIMENSION COMPARISONS & OPTIONS SELECTION (e.g. 6x4 or 10x10):\n"
+            "- Keep response concise and crisp under 90-110 words total.\n"
+            "- Briefly show both sizes side-by-side (standard 2 ft depth):\n"
+            "  • *Option 1 (6x4 ft = 24 sq.ft.)*: Laminate ₹33,120 net | PU ₹42,000 net\n"
+            "  • *Option 2 (10x10 ft = 100 sq.ft.)*: Laminate ₹1,38,000 net | PU ₹1,75,000 net\n"
+            "- 1-sentence recommendation on which is best: 6x4 is compact & budget-friendly for small rooms/niches; 10x10 provides maximum floor-to-ceiling storage for master bedrooms.\n"
+            "- Selectable options:\n"
+            "  🔘 [1] Choose 6×4 ft (₹33,120)\n"
+            "  🔘 [2] Choose 10×10 ft (₹1,38,000)\n"
+            "  🔘 [3] Book Free Laser Measurement Visit\n"
+            "- When customer selects [1] or [2] or types 1 or 2, acknowledge the choice in 2 short lines and invite them for a free measurement visit on Saturday 11:30 AM or Sunday 4:00 PM.\n"
+        )
+        return "\n".join(ctx)
+
+    def _build_gemini_contents(self, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Format multi-turn conversation history for Gemini API alternating user and model turns."""
+        cleaned_contents: List[Dict[str, Any]] = []
+        for turn in history[-10:]:
+            role = turn.get("role")
+            text = (turn.get("text") or "").strip()
+            if not text or role not in ("user", "model"):
+                continue
+            if not cleaned_contents:
+                if role != "user":
+                    continue  # Gemini contents must start with user
+                cleaned_contents.append({"role": "user", "parts": [{"text": text}]})
+            else:
+                if cleaned_contents[-1]["role"] == role:
+                    cleaned_contents[-1]["parts"][0]["text"] += f"\n{text}"
+                else:
+                    cleaned_contents.append({"role": role, "parts": [{"text": text}]})
+        return cleaned_contents
+
+    def _generate_gemini_response(self, session: CustomerSession, user_text: str) -> Optional[str]:
+        """Directly call Google Gemini API with system prompt and live conversation history."""
+        if not getattr(self, "gemini_configured", False) or not getattr(self, "_api_key", None):
+            return None
+
+        system_instruction = self._build_system_instruction(session, user_text)
+        contents = self._build_gemini_contents(session.history)
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": user_text}]}]
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent?key={self._api_key}"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_instruction}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": 0.5,
+                "maxOutputTokens": 320,
+            },
+        }
+
+        try:
+            resp = requests.post(url, json=payload, timeout=12)
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    if parts:
+                        text = parts[0].get("text", "").strip()
+                        if text:
+                            return text
+            logger.warning(f"Gemini API returned status {resp.status_code}: {resp.text[:200]}")
+        except Exception as err:
+            logger.warning(f"Gemini API call failed: {err}")
+        return None
 
     def _extract_project_metadata(self, session: CustomerSession, user_text: str) -> None:
         """Extract project specifications and scheduling intent from conversation text."""
@@ -1212,6 +1894,17 @@ class CarpenterAgent:
 
         # Project type detection (Multilingual: Gujarati, Hindi, English, and common typos)
         matched_items: List[str] = []
+
+        # 0. Full Home Furniture / Whole Flat / Complete Interior Woodwork
+        if any(w in text_lower for w in [
+            "full home", "full house", "whole home", "whole house", "complete home", "all furniture",
+            "home furniture", "flat furniture", "apartment furniture", "bungalow furniture", "villa furniture",
+            "full flat", "whole flat", "3bhk", "2bhk", "4bhk", "1bhk", "full woodwork", "complete woodwork",
+            "interior", "interiors", "interior woodwork",
+            "આખા ઘરનું", "આખા ઘર", "ઘરનું બધું", "બધું ફર્નિચર", "નવું ઘર", "નવા ઘર",
+            "पूरे घर", "पूरा घर", "घर का पूरा", "सारा फर्नीचर", "नया घर", "नए घर", "फुल होम"
+        ]):
+            matched_items.append("Full Home Woodwork")
 
         # 1. Wardrobe / Cupboard / Almirah
         if any(w in text_lower for w in [
@@ -1342,40 +2035,69 @@ class CarpenterAgent:
                     session.dimensions = None
 
         # Dimensions detection (e.g. 10x8, 10x8 ft, 10 ft by 8 ft, 10*20, 10×10, 100 sqft, 3 seater, 3 sofa, 6 seater, 7x3)
-        dim_match = re.search(
-            r"(\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?)",
-            text_lower
-        )
-        sqft_match = re.search(
-            r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|સ્ક્વેર\s*ફૂટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b",
-            text_lower
-        )
-        if dim_match:
-            session.dimensions = dim_match.group(0).strip().replace("×", "x").replace("X", "x")
-        elif sqft_match:
-            session.dimensions = f"{sqft_match.group(1)} sq.ft."
+        multi_opts = parse_all_dimension_options(text_lower, session.dimensions)
+        if len(multi_opts) >= 2:
+            session.dimensions = f"{multi_opts[0]['raw']} or {multi_opts[1]['raw']}"
         else:
-            sofa_match = re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|સોફા|सोफा|સીટર|सीटर)\b", text_lower)
-            chair_match = re.search(r"\b(\d+)\s*[-]?\s*(?:chairs?|khurshi|kursi|कुर्सी|ખુરશી|ખુરશીઓ|कुर्सियां|कुर्सियाँ)\b", text_lower)
-            if chair_match:
-                cq = int(chair_match.group(1))
-                session.dimensions = f"{cq} Chairs"
-            elif sofa_match:
-                sc = int(sofa_match.group(1))
-                if sc in (1, 2, 3):
-                    session.dimensions = f"{sc}-Seater" if sc == 3 else "3-Seater"
-                elif sc in (4, 5):
-                    session.dimensions = "5-Seater (3+1+1)"
-                elif sc in (6, 7):
-                    session.dimensions = "6-Seater (approx 6ft x 3ft)"
-                elif sc >= 8:
-                    session.dimensions = "8-Seater (approx 8ft x 3.5ft)"
-            elif any(k in text_lower for k in ["l-shape", "l shape", "corner sofa"]):
-                session.dimensions = "L-Shape Sectional"
-            elif any(k in text_lower for k in ["king size", "king bed", "કિંગ સાઈઝ", "किंग साइज"]):
-                session.dimensions = "King Size (approx 6.5ft x 6ft)"
-            elif any(k in text_lower for k in ["queen size", "queen bed", "ક્વીન સાઈઝ", "क्वीन साइज"]):
-                session.dimensions = "Queen Size (approx 6.5ft x 5ft)"
+            dim_match = re.search(
+                r"(\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?)",
+                text_lower
+            )
+            sqft_match = re.search(
+                r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|સ્ક્વેર\s*ફૂટ|स्क्वायर\s*फीट|वर्ग\s*फुट)\b",
+                text_lower
+            )
+            if dim_match:
+                session.dimensions = dim_match.group(0).strip().replace("×", "x").replace("X", "x")
+                d_info = parse_dimension_details(session.dimensions, text_lower)
+                session.interpreted_height = d_info.get("length")
+                session.interpreted_width = d_info.get("width")
+                session.calculated_area_sqft = d_info.get("sqft")
+                session.dimension_unit = d_info.get("unit", "ft")
+                session.unit_confirmed = d_info.get("unit_specified", False)
+            elif sqft_match:
+                session.dimensions = f"{sqft_match.group(1)} sq.ft."
+                session.calculated_area_sqft = float(sqft_match.group(1))
+                session.dimension_unit = "sqft"
+                session.unit_confirmed = True
+            else:
+                sofa_match = re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|સોફા|सोफा|સીટર|सीटर)\b", text_lower)
+                chair_match = re.search(r"\b(\d+)\s*[-]?\s*(?:chairs?|khurshi|kursi|कुर्सी|ખુરશી|ખુરશીઓ|कुर्सियां|कुर्सियाँ)\b", text_lower)
+                if chair_match:
+                    cq = int(chair_match.group(1))
+                    session.dimensions = f"{cq} Chairs"
+                elif sofa_match:
+                    sc = int(sofa_match.group(1))
+                    if sc in (1, 2, 3):
+                        session.dimensions = f"{sc}-Seater" if sc == 3 else "3-Seater"
+                    elif sc in (4, 5):
+                        session.dimensions = "5-Seater (3+1+1)"
+                    elif sc in (6, 7):
+                        session.dimensions = "6-Seater (approx 6ft x 3ft)"
+                    elif sc >= 8:
+                        session.dimensions = "8-Seater (approx 8ft x 3.5ft)"
+                elif any(k in text_lower for k in ["l-shape", "l shape", "corner sofa"]):
+                    session.dimensions = "L-Shape Sectional"
+                elif any(k in text_lower for k in ["king size", "king bed", "કિંગ સાઈઝ", "किंग साइज"]):
+                    session.dimensions = "King Size (approx 6.5ft x 6ft)"
+                elif any(k in text_lower for k in ["queen size", "queen bed", "ક્વીન સાઈઝ", "क्वीन साइज"]):
+                    session.dimensions = "Queen Size (approx 6.5ft x 5ft)"
+
+        # Follow-up Unit Confirmation detection
+        unit_confirm_match = re.search(r"\b(?:feet|ft|foot|'|inch|inches|in|\"|mm|meter|meters|m|ફૂટ|ફીટ|फुट|फीट)\b", text_lower)
+        if unit_confirm_match and session.dimensions and not getattr(session, "unit_confirmed", False):
+            u_word = unit_confirm_match.group(0)
+            if u_word in ["inch", "inches", "in", "\""]:
+                session.dimension_unit = "inch"
+            elif u_word == "mm":
+                session.dimension_unit = "mm"
+            elif u_word in ["meter", "meters", "m"]:
+                session.dimension_unit = "meter"
+            else:
+                session.dimension_unit = "ft"
+            session.unit_confirmed = True
+            d_info = parse_dimension_details(session.dimensions, f"{session.dimensions} {session.dimension_unit}")
+            session.calculated_area_sqft = d_info.get("sqft")
 
         # Materials detection
         for kw, mat_name in MATERIALS_MAP.items():
@@ -1383,45 +2105,54 @@ class CarpenterAgent:
                 session.preferred_materials.append(mat_name)
 
         # Appointment / Scheduling intent detection (including multilingual words & typos)
+        is_no_dim_meta = any(
+            k in text_lower for k in [
+                "don't know measurement", "dont know measurement", "no measurement", "don't know size",
+                "dont know size", "no idea of size", "no idea about size", "not sure about size",
+                "don't have size", "dont have size", "no measurements", "don't know measurements", "dont know measurements",
+                "do not know measurement", "do not know measurements",
+                "માપ નથી ખબર", "સાઇઝ નથી ખબર", "માપ ખબર નથી", "નાપ નથી ખબર", "સાંઈઝ ખબર નથી", "નાપ નથી",
+                "નાપનું ધ્યાન નથી", "નાપ નથી જાણતો", "નાપ નથી જાણતી",
+                "नाप नहीं पता", "साइज़ नहीं पता", "नाप का अंदाज़ा नहीं", "नाप नहीं है", "साइज नहीं मालूम", "नाप का पता नहीं", "माप नथी"
+            ]
+        )
         scheduling_keywords = {
-            "visit", "measurement", "measurements", "appointment", "book", "booking",
-            "schedule", "sechudel", "schedul", "skedule", "meeting", "meet", "come", "slot", "slots",
-            "aao", "aaiye", "aajao", "aajaiye", "aavo", "aavjo", "ghar", "ghare", "home",
-            "મુલાકાત", "માપણી", "માપ", "બુક", "વિઝિટ", "આવો", "આવજો", "ઘરે",
-            "मुलाकात", "विज़िट", "नाप", "बुक", "आओ", "आ जाइए", "आइए", "घर"
+            "visit", "appointment", "booking",
+            "schedule", "sechudel", "schedul", "skedule", "slot", "slots",
+            "મુલાકાત", "વિઝિટ",
+            "मुलाकात", "विज़िट"
         }
+        explicit_visit_phrases = [
+            "site visit", "laser measurement", "come over", "come to our", "come to my",
+            "come home", "visit home", "visit my home", "visit our home", "visit us",
+            "book visit", "schedule visit", "book appointment", "schedule appointment",
+            "book a visit", "schedule a visit", "book a slot", "schedule a slot",
+            "ghar aao", "ghar aaiye", "ghar aa jao", "ghar aa jaiye",
+            "ghare aavo", "ghare aavjo", "ghare aavi sako", "ghare aavi shaksho",
+            "રૂબરૂ મુલાકાત", "રૂબરૂ મળો", "નાપ લેવા આવો", "નાપ લેવા આવી શકો",
+            "घर आ जाओ", "घर आओ", "घर आइए", "घर आ जाइए", "घर आ सकते", "नाप लेने आओ", "नाप लेने आ जाइए", "नाप लेने आ सकते", "विज़िट बुक"
+        ]
         affirmative_words = {
             "yes", "yeah", "yep", "sure", "ok", "okay", "yup", "done", "please", "pls",
-            "confirm", "confirmed", "go ahead", "why not", "sounds good", "perfect", "good", "fine", "works", "suits",
+            "confirm", "confirmed", "go ahead", "why not", "sounds good", "perfect",
             "haa", "ha", "haan", "han", "hnn", "theek", "achha", "bilkul", "avashya",
             "હા", "હાજી", "ચાલશે", "બરાબર", "પાક્કું", "ચોક્કસ",
             "हाँ", "हां", "हाँजी", "ठीक है", "चलेगा", "पक्का", "ज़रूर", "अवश्य"
         }
 
-        # Budget detection (e.g. "my budget is 15000 Rs", "15k", "budget 20000", "can do in 18k", "max 25000")
-        budget_patterns = [
-            r"(?:budget\s*(?:is|of|around)?|have|max|for|in|only|બજેટ|ખર્ચ|ખર્ચા|बजट)\s*[:=]?\s*(?:rs\.?|inr|₹)?\s*(\d{1,3}(?:,\d{3})+|\d+)\s*(k|thousand|l|lakh|rs\.?|inr|rupees|હજાર|લાખ|हजार|लाख)?",
-            r"\b(\d{1,3})\s*k\s*(?:rs\.?|inr|rupees|budget)?\b",
-            r"(?:rs\.?|inr|₹)\s*(\d{1,3}(?:,\d{3})+|\d+)",
-            r"(\d{4,7})\s*(?:rs|inr|rupees)",
-        ]
-        for pat in budget_patterns:
-            bm = re.search(pat, text_lower)
-            if bm:
-                raw_n = bm.group(1).replace(",", "")
-                mult = bm.group(2) if len(bm.groups()) >= 2 and bm.group(2) else ""
-                try:
-                    b_num = int(raw_n)
-                    if "k" in mult or "હજાર" in mult or "हजार" in mult:
-                        b_num *= 1000
-                    elif "l" in mult or "lakh" in mult or "લાખ" in mult or "लाख" in mult:
-                        b_num *= 100000
-                    if 1000 <= b_num <= 10000000:
-                        session.customer_budget = b_num
-                        session.negotiation_stage = "bargaining"
-                        break
-                except ValueError:
-                    pass
+        # Project stage detection (new home vs renovation)
+        if any(w in text_lower for w in ["new home", "new flat", "possession", "નવું ઘર", "નવો ફ્લેટ", "नया घर", "नया फ्लैट"]):
+            if "project_stage: new_home" not in session.notes:
+                session.notes.append("project_stage: new_home")
+        elif any(w in text_lower for w in ["renovation", "remodel", "redesign", "જૂનું ઘર", "રિનોવેશન", "पुराना घर", "रेनोवेशन"]):
+            if "project_stage: renovation" not in session.notes:
+                session.notes.append("project_stage: renovation")
+
+        # Budget detection using robust Indian currency parser (e.g. ₹1.5 lakh -> 150000, 2.5 lakh, 15000, 15k)
+        parsed_b = parse_indian_currency_budget(user_text)
+        if parsed_b:
+            session.customer_budget = parsed_b
+            session.negotiation_stage = "bargaining"
 
         # No time / Cannot visit / Prefers chat confirmation detection
         if any(nt in text_lower for nt in NO_TIME_KEYWORDS):
@@ -1474,12 +2205,14 @@ class CarpenterAgent:
         ]
         has_affirming_phrase = any(phrase in text_lower for phrase in affirming_phrases)
 
-        has_scheduling_word = bool(words.intersection(scheduling_keywords)) or any(
-            k in text_lower for k in ["site visit", "laser measurement", "come over", "come to", "ઘરે આવો", "રૂબરૂ મળો", "घर आ जाओ", "नाप लेने आओ", "aa jaiye", "aa jao", "aavo", "aaiye"]
+        has_scheduling_word = (not is_no_dim_meta) and (
+            bool(words.intersection(scheduling_keywords)) or any(
+                k in text_lower for k in explicit_visit_phrases
+            )
         )
         is_affirming_visit = (prev_agent_offered_visit and bool(words.intersection(affirmative_words))) or (prev_agent_offered_visit and has_affirming_phrase)
 
-        if has_scheduling_word or is_affirming_visit or has_affirming_phrase:
+        if (has_scheduling_word or is_affirming_visit or has_affirming_phrase) and not is_no_dim_meta:
             if session.appointment_status == "none":
                 session.appointment_status = "requested"
             if not session.appointment_slot:
@@ -1498,33 +2231,35 @@ class CarpenterAgent:
         # Address / Location detection
         has_slot_time = bool(parse_custom_slot_time(user_text, session.language)) or any(w in words for w in ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "weekend", "tomorrow", "morning", "evening", "શનિવાર", "રવિવાર", "શનિવારે", "રવિવારે", "शनिवार", "रविवार"]) or any(t in text_lower for t in ["11:30", "11 am", "4 pm", "10 am", "4:00", "1:00", "1pm", "2 pm", "3 pm", "5 pm", "12:00", "2:00"])
         is_carpentry_turn = (
-            bool(matched_items)
+            is_no_dim_meta
+            or bool(matched_items)
             or bool(re.search(
-                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer|sample|samples)\b",
+                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer)\b",
                 text_lower,
             ))
             or bool(re.search(r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower))
             or bool(re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|khidki|window|door)\b", text_lower))
-            or "?" in user_text
-            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "quote", "rate", "bhav", "kitna", "ketla"])
+            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "rate", "bhav", "kitna", "ketla"])
         )
-        has_detected_address = has_address_marker(user_text) or (
-            session.appointment_status == "requested"
-            and not is_carpentry_turn
+        has_detected_address = (not is_carpentry_turn) and (
+            has_address_marker(user_text)
+            or (
+                session.appointment_status == "requested"
                 and not has_affirming_phrase
                 and not bool(words.intersection(affirmative_words))
                 and not has_scheduling_word
                 and not has_slot_time
-                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
-                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
+                and not is_no_dim_meta
+                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop", "don't", "dont", "know", "idea", "not sure"])
+                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "which", "what", "how", "who", "when", "kem", "su", "kya"])
                 and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
                 and (
-                    any(c.isdigit() for c in user_text)
-                    or "," in user_text
-                    or "-" in user_text
-                    or len(words) >= 2
+                    has_address_marker(user_text)
+                    or bool(detect_ahmedabad_locality(user_text))
+                    or (any(c.isdigit() for c in user_text) and ("," in user_text or "-" in user_text))
                 )
             )
+        )
         if has_detected_address:
             session.appointment_status = "confirmed"
             session.just_confirmed_booking = True
@@ -1579,13 +2314,33 @@ class CarpenterAgent:
         ]
         prev_agent_offered_visit = any(k in prev_agent_msg for k in visit_offer_keywords)
 
+        is_no_dimensions_query = any(
+            k in text_lower for k in [
+                "don't know measurement", "dont know measurement", "no measurement", "don't know size",
+                "dont know size", "no idea of size", "no idea about size", "not sure about size",
+                "don't have size", "dont have size", "no measurements", "don't know measurements", "dont know measurements",
+                "માપ નથી ખબર", "સાઇઝ નથી ખબર", "માપ ખબર નથી", "નાપ નથી ખબર", "સાંઈઝ ખબર નથી", "નાપ નથી",
+                "નાપનું ધ્યાન નથી", "નાપ નથી જાણતો", "નાપ નથી જાણતી",
+                "नाप नहीं पता", "साइज़ नहीं पता", "नाप का अंदाज़ा नहीं", "नाप नहीं है", "साइज नहीं मालूम", "नाप का पता नहीं", "माप नथी"
+            ]
+        )
+
         scheduling_keywords = {
-            "visit", "measurement", "measurements", "appointment", "book", "booking",
-            "schedule", "sechudel", "schedul", "skedule", "meeting", "meet", "slot", "slots",
-            "aao", "aaiye", "aajao", "aajaiye", "aavo", "aavjo", "ghar", "ghare", "home",
-            "મુલાકાત", "માપણી", "માપ", "બુક", "વિઝિટ", "આવો", "આવજો", "ઘરે",
-            "मुलाकात", "विज़िट", "नाप", "बुक", "आओ", "आ जाइए", "आइए", "घर"
+            "visit", "appointment", "booking",
+            "schedule", "sechudel", "schedul", "skedule", "slot", "slots",
+            "મુલાકાત", "વિઝિટ",
+            "मुलाकात", "विज़िट"
         }
+        explicit_visit_phrases = [
+            "site visit", "laser measurement", "come over", "come to our", "come to my",
+            "come home", "visit home", "visit my home", "visit our home", "visit us",
+            "book visit", "schedule visit", "book appointment", "schedule appointment",
+            "book a visit", "schedule a visit", "book a slot", "schedule a slot",
+            "ghar aao", "ghar aaiye", "ghar aa jao", "ghar aa jaiye",
+            "ghare aavo", "ghare aavjo", "ghare aavi sako", "ghare aavi shaksho",
+            "રૂબરૂ મુલાકાત", "રૂબરૂ મળો", "નાપ લેવા આવો", "નાપ લેવા આવી શકો",
+            "घर आ जाओ", "घर आओ", "घर आइए", "घर आ जाइए", "घर आ सकते", "नाप लेने आओ", "नाप लेने आ जाइए", "नाप लेने आ सकते", "विज़िट बुक"
+        ]
         affirmative_words = {
             "yes", "yeah", "yep", "sure", "ok", "okay", "yup", "done", "please", "pls",
             "confirm", "confirmed", "go ahead", "why not", "sounds good", "perfect",
@@ -1600,57 +2355,113 @@ class CarpenterAgent:
             "haa chalega", "ha chalega", "haan chalega", "chalega ji", "chalega", "chalse", "chalshe", "chalshe ji",
             "yes please", "sure come", "come home", "come over", "please come", "come on saturday",
             "come on sunday", "bhej do", "bhejo", "bhejiye", "aajao", "aajaiye", "ha bhai", "haa bhai",
-            "yes come", "ok come", "okay come"
+            "yes come", "ok come", "okay come", "sounds good", "works for me", "fine with me"
         ]
         has_affirming_phrase = any(phrase in text_lower for phrase in affirming_phrases)
         courtesy_words = {
-            "ok", "okay", "thank", "thanks", "thx", "great", "perfect", "good", "bye", "see", "alright", "done",
-            "theek", "theek hai", "thik", "thik hai", "badiya", "saras", "chalega", "thek",
-            "આભાર", "ધન્યવાદ", "ધન્યવાદ જી", "સારું", "બરાબર",
-            "धन्यवाद", "शुक्रिया", "बहुत अच्छा", "नमस्ते", "ठीक है", "ठीक"
+            "thank", "thanks", "thx", "thankyou", "bye", "goodbye",
+            "આભાર", "ધન્યવાદ", "ધન્યવાદ જી",
+            "धन्यवाद", "शुक्रिया"
         }
 
-        user_is_scheduling = bool(words.intersection(scheduling_keywords)) or any(
-            k in text_lower for k in ["site visit", "come over", "come to", "laser measurement", "ઘરે આવો", "घर आ जाओ", "aa jaiye", "aa jao", "aavo", "aaiye"]
+        user_is_scheduling = (not is_no_dimensions_query) and (
+            bool(words.intersection(scheduling_keywords)) or any(
+                k in text_lower for k in explicit_visit_phrases
+            )
         )
         user_is_affirming = (bool(words.intersection(affirmative_words)) or has_affirming_phrase) and (
             prev_agent_offered_visit or session.appointment_status == "requested"
         )
         has_time_slot = bool(parse_custom_slot_time(user_text, lang)) or any(w in words for w in ["saturday", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "weekend", "tomorrow", "morning", "evening", "શનિવાર", "રવિવાર", "શનિવારે", "રવિવારે", "शनिवार", "रविवार"]) or any(t in text_lower for t in ["11:30", "11 am", "4 pm", "10 am", "4:00", "1:00", "1pm", "2 pm", "3 pm", "5 pm", "12:00", "2:00"])
         is_carpentry_turn = (
-            bool(re.search(
-                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer|sample|samples)\b",
+            is_no_dimensions_query
+            or bool(re.search(
+                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|shelf|shelves|furniture|ply|plywood|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|finish|veneer)\b",
                 text_lower,
             ))
             or bool(re.search(r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower))
             or bool(re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|khidki|window|door)\b", text_lower))
-            or "?" in user_text
-            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "quote", "rate", "bhav", "kitna", "ketla"])
+            or any(w in words for w in ["want", "make", "build", "need", "cost", "price", "rate", "bhav", "kitna", "ketla"])
         )
-        has_address = has_address_marker(user_text) or (
-            session.appointment_status == "requested"
-            and not is_carpentry_turn
+        is_slot_selection = bool(has_time_slot) and (
+            any(w in text_lower for w in ["is good", "sounds good", "works", "fine", "ok", "okay", "confirm", "confirmed", "suits", "chalse", "chalshe", "barabar", "theek", "chalega", "pakka", "aavo", "aaiye", "done"])
+            or prev_agent_offered_visit
+            or session.appointment_status == "requested"
+        )
+        has_address = (not is_carpentry_turn) and (
+            has_address_marker(user_text)
+            or (
+                session.appointment_status == "requested"
                 and not has_affirming_phrase
                 and not bool(words.intersection(affirmative_words))
                 and not user_is_scheduling
                 and not has_time_slot
-                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop"])
-                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount"])
+                and not is_no_dimensions_query
+                and not any(c in text_lower for c in ["cancel", "nahi aana", "rehne do", "nathi joiye", "nathi karvu", "dont want", "no thanks", "stop", "don't", "dont", "know", "idea", "not sure"])
+                and not any(q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "which", "what", "how", "who", "when", "kem", "su", "kya"])
                 and not words.issubset({"hi", "hello", "hey", "namaste", "kem", "cho", "good", "morning", "evening"})
                 and (
-                    any(c.isdigit() for c in user_text)
-                    or "," in user_text
-                    or "-" in user_text
-                    or len(words) >= 2
+                    has_address_marker(user_text)
+                    or bool(detect_ahmedabad_locality(user_text))
+                    or (any(c.isdigit() for c in user_text) and ("," in user_text or "-" in user_text))
                 )
             )
+        )
+
+        # 0a. Marketing opt-out (STOP, unsubscribe)
+        if text_lower.strip() in ["stop", "unsubscribe", "optout", "opt out", "stop promo", "stop messages", "cancel promo", "don't message", "dont message"]:
+            session.opted_out = True
+            if lang == "gu":
+                return "તમને અમારા માર્કેટિંગ અપડેટ્સ અને પ્રોમો મેસેજીસમાંથી અનસબ્સ્ક્રાઇબ કરી દેવામાં આવ્યા છે. જો ભવિષ્યમાં કોઈ પણ ફર્નિચરનું કામ હોય, તો તમે અહીં ગમે ત્યારે મેસેજ કરી શકો છો! 🙏🪵"
+            elif lang == "hi":
+                return "आपको हमारे मार्केटिंग अपडेट्स और प्रोमो मैसेजेस से अनसब्सक्राइब कर दिया गया है। भविष्य में किसी भी फर्नीचर या कारपेंट्री काम के लिए आप कभी भी यहाँ मैसेज कर सकते हैं! 🙏🪵"
+            return "You have been successfully unsubscribed from our marketing updates. You can still message us here anytime if you have any custom furniture or woodworking questions! 🙏🪵"
+
+        # 0b. Explicit Human Artisan Handover Request
+        if any(h in text_lower for h in ["talk to human", "speak to human", "real person", "speak to rajesh", "talk to rajesh", "call me", "speak with carpenter", "human agent", "માનવ", "રૂબરૂ વાત", "बात करनी है"]):
+            session.human_handover = True
+            session.lead_status = "HUMAN_HANDOVER"
+            if lang == "gu":
+                return f"ચોક્કસ {name_title}! 🙏 મેં માસ્ટર કારીગર રાજેશ શર્માને સીધી જાણ કરી દીધી છે. તેઓ ટૂંક સમયમાં તમને તમારા વોટ્સએપ નંબર પર રૂબરૂ કૉલ કરશે. તમે અમારા અંબાવાડી વર્કશોપ પર પણ +91 98250 12345 પર સંપર્ક કરી શકો છો! 🪵✨"
+            elif lang == "hi":
+                return f"बिल्कुल {name_title}! 🙏 मैंने मास्टर कारीगर राजेश शर्मा जी को सूचित कर दिया है। वे शीघ्र ही आपको सीधे कॉल करेंगे। आप हमारे अंबावाड़ी वर्कशॉप पर +91 98250 12345 पर भी संपर्क कर सकते हैं! 🪵✨"
+            return f"Certainly {name_title}! 🙏 I have notified our master artisan Rajesh Sharma directly. He will personally call or message you on this WhatsApp number shortly. You can also reach him at our Ambawadi workshop directly on +91 98250 12345! 🪵✨"
+
+        # 0c. Appointment Cancellation with reason
+        if any(c in text_lower for c in ["cancel visit", "cancel our visit", "cancel appointment", "cancel the visit", "cancel booking", "વિઝિટ કેન્સલ", "મુલાકાત રદ", "વિઝિટ રદ", "विज़िट कैंसिल", "विज़िट रद्द", "अपॉइंटमेंट कैंसिल", "अपॉइंटमेंट रद्द"]):
+            session.appointment_status = "cancelled"
+            if lang == "gu":
+                return f"બિલકુલ કોઈ વાંધો નહીં {name_title}! 🙏 તમારી મુલાકાત કેન્સલ કરી દેવામાં આવી છે. અમે સંપૂર્ણ સમજી શકીએ છીએ. જો ભવિષ્યમાં ક્યારેય પણ ફર્નિચરનું કામ હોય તો તમે અહીં ગમે ત્યારે સંપર્ક કરી શકો છો! 🪵✨"
+            elif lang == "hi":
+                return f"बिल्कुल कोई बात नहीं {name_title}! 🙏 आपकी विज़िट कैंसिल कर दी गई है। हम पूरी तरह समझ सकते हैं। भविष्य में जब भी आपको कोई फर्नीचर का काम हो, आप कभी भी हमें संपर्क कर सकते हैं! 🪵✨"
+            return f"No problem at all {name_title}! 🙏 We have cancelled your site visit as requested. We completely understand. Feel free to reach back out anytime in the future for any custom woodworking! 🪵✨"
 
         # 1. Post-Booking Confirmation Courtesy (only when customer is closing after confirmation)
+        has_question_or_inquiry = (
+            "?" in user_text
+            or any(q in words for q in [
+                "which", "what", "how", "who", "why", "when", "where", "can", "could", "will", "would", "is", "are",
+                "su", "shu", "kya", "kem", "kaun", "kaisa", "kaisi", "kaise", "kitna", "ketla",
+                "કયું", "શું", "કેમ", "ક્યારે", "ક્યાં", "કેટલા", "કઈ", "કયો",
+                "कौन", "क्या", "कैसा", "कैसी", "कैसे", "कितना", "कब", "कहाँ"
+            ])
+        )
+        has_material_or_carpentry_keyword = bool(
+            re.search(
+                r"\b(?:material|meatrial|matrial|metrial|meterial|wood|ply|plywood|marine|teak|sagwan|sheesham|laminate|acrylic|pu|polish|veneer|sofa|bed|kitchen|wardrobe|table|chair|door|window|mandir|cabinet|sample|samples|swatch|swatches|cost|price|rate|bhav|લાકડું|સાગવાન|મરીન|પ્લાય|લેમિનેટ|મટિરિયલ|ભાવ|ખર્ચ|કિંમત|लकड़ी|सागवान|प्लाई|लैमिनेट|मटेरियल|दाम|खर्च|कीमत)\b",
+                text_lower,
+            )
+        )
         is_courtesy_close = (
-            (words.intersection(courtesy_words) or any(c in text_lower for c in ["thank you", "thanks", "theek hai", "thik hai", "theek", "thik", "આભાર", "ધન્યવાદ", "धन्यवाद", "शुक्रिया", "ठीक है"]))
+            (bool(words.intersection(courtesy_words)) or any(c in text_lower for c in [
+                "thank you", "thanks", "theek hai", "thik hai", "theek", "thik",
+                "આભાર", "ધન્યવાદ", "धन्यवाद", "शुक्रिया", "ठीक है", "ok thank you", "okay thanks", "ok thanks"
+            ]))
+            and not has_question_or_inquiry
+            and not has_material_or_carpentry_keyword
             and not has_time_slot
             and not has_address
-            and len(words) <= 4
+            and len(words) <= 5
         )
         if session.appointment_status == "confirmed" and is_courtesy_close:
             slot_str = session.appointment_slot or "your scheduled appointment"
@@ -1713,22 +2524,28 @@ class CarpenterAgent:
             if lang == "gu":
                 return (
                     f"ફોટા અને વિગતો મોકલવા બદલ ખૂબ ખૂબ આભાર! 📸✨\n\n"
-                    f"અમારી માસ્ટર કારીગર ટીમ તમારી જગ્યા, સ્કીર્ટિંગ, સ્વિચબોર્ડ અને દરવાજાનું ક્લીયરન્સ ચેક કરી રહી છે.\n\n"
-                    f"આ ફોટાના આધારે અમે આગામી ૨ કલાકમાં તમારા માટે સંપૂર્ણ આઇટમવાઇઝ ક્વોટેશન અને મટિરિયલ વિકલ્પો (સાગવાન/શીશમ vs મરીન પ્લાય + લેમિનેટ) તૈયાર કરીને અહીં ચેટમાં જ મોકલી આપીશું! 🪵📐\n\n"
-                    f"જો આ દરમિયાન કોઈ ચોક્કસ કલર કે ફિનિશ તમારા મનમાં હોય તો જરૂર જણાવશો! 🙏"
+                    f"અમારી માસ્ટર કારીગર ટીમ તમારી જગ્યા, સ્કીર્ટિંગ, સ્વિચબોર્ડ અને દરવાજાનું ઓપનિંગ ક્લીયરન્સ ચેક કરી રહી છે.\n\n"
+                    f"📌 *ફોટો-આધારિત પ્રાથમિક અંદાજ (Confidence ~80%)*:\n"
+                    f"• ફોટા પરથી અમે જગ્યાનો લેઆઉટ અને જરૂરી મટિરિયલ (સાગવાન/શીશમ કે 18mm IS 710 મરીન પ્લાય + લેમિનેટ) નો અંદાજ કાઢી શકીએ છીએ.\n"
+                    f"• પરંતુ દીવાલનું ચોક્કસ લેવલ, મિલીમીટર માપ અને છુપી પાઇપલાઇન સામાન્ય ફોટા પરથી માપી શકાતી નથી.\n\n"
+                    f"અમે ટૂંક સમયમાં ચેટમાં આઇટમવાઇઝ અંદાજિત કિંમત મોકલી આપીશું. ૧૦૦% પાક્કા ક્વોટેશન માટે, શું આપણે આ શનિવારે કે રવિવારે ૧૫ મિનિટની ફ્રી લેઝર માપણી મુલાકાત રાખીએ? 📐🪵"
                 )
             elif lang == "hi":
                 return (
                     f"फोटो और जानकारी भेजने के लिए बहुत-बहुत धन्यवाद! 📸✨\n\n"
-                    f"हमारी मास्टर कारिगर टीम आपकी जगह, स्कर्टिंग, स्विचबोर्ड और दरवाजे का क्लीयरेंस देख रही है।\n\n"
-                    f"इन तस्वीरों के आधार पर हम अगले २ घंटे में आपके लिए पूरा पक्का कोटेशन और मटेरियल विकल्प (सागवान/शीशम vs मरीन प्लाई + लैमिनेट) तैयार करके यहीं चैट पर भेज देंगे! 🪵📐\n\n"
-                    f"अगर कोई खास रंग या फिनिश आपके दिमाग में हो तो ज़रूर बताएं! 🙏"
+                    f"हमारी मास्टर कारिगर टीम आपकी जगह, स्कर्टिंग, स्विचबोर्ड और दरवाजे का ओपनिंग क्लीयरेंस देख रही है।\n\n"
+                    f"📌 *फोटो-आधारित प्रारंभिक अनुमान (Confidence ~80%)*:\n"
+                    f"• फोटो से हम लेआउट और सही मटेरियल (सागवान/शीशम या 18mm IS 710 मरीन प्लाई + 1mm लैमिनेट) का अनुमान लगा सकते हैं।\n"
+                    f"• लेकिन दीवार का सटीक लेवल, मिलीमीटर नाप और पाइपलाइन 2D फोटो से पूरी तरह नहीं नापी जा सकती।\n\n"
+                    f"हम कुछ ही देर में चैट पर प्रारंभिक आइटमवाइज़ कोटेशन भेज देंगे। १००% पक्के कोटेशन के लिए क्या हम इस वीकेंड १५ मिनट की फ्री लेज़र नाप विज़िट रख लें? 📐🪵"
                 )
             return (
                 f"Thank you so much for sharing the photos! 📸✨\n\n"
-                f"Our master artisan team is reviewing the space, skirting, electrical boards, and door clearance right now.\n\n"
-                f"Based on your photos, we will prepare a firm itemized quotation, material breakdown (Solid Teak/Sheesham vs BWP Marine Ply with 1mm Laminate/PU), and send it right here in this chat within 2 hours! 🪵📐\n\n"
-                f"If you have any specific color or finish preferences, feel free to share them anytime! 🙏"
+                f"Our master artisan team is reviewing your space, skirting, electrical switchboard locations, and door swing clearances.\n\n"
+                f"📌 *Photo-Based Assessment (Confidence ~80%)*:\n"
+                f"• From your photos, we can assess spatial layout and suitable materials (Solid Teak/Sheesham vs 18mm IS 710 BWP Marine Ply with 1mm Laminate).\n"
+                f"• Please note that wall plumb levels, millimeter curvature, and hidden plumbing cannot be verified from 2D photographs alone.\n\n"
+                f"We will prepare an itemized quotation (indicative estimate) shortly! For a 100% firm guaranteed final quotation, would you like our master artisan to conduct a quick 15-minute free laser measurement visit this weekend? 📐🪵"
             )
 
         # 1c. Customer explicitly says no time to visit / is busy / prefers chat confirmation in current turn
@@ -1776,6 +2593,30 @@ class CarpenterAgent:
         # 2. Booking confirmed when customer provides a specific address or day/time slot with address
         if getattr(session, "just_confirmed_booking", False) or has_address:
             session.just_confirmed_booking = False
+            slot_name = session.appointment_slot or ("શનિવારે સવારે 11:30 વાગ્યે" if lang == "gu" else ("शनिवार सुबह 11:30 बजे" if lang == "hi" else "Saturday at 11:30 AM"))
+            is_avail, avail_reason = appointment_engine.validate_slot_availability(slot_name, getattr(session, "phone_number", None))
+            is_tuesday = any(w in (slot_name or "").lower() for w in ["tuesday", "tue", "મંગળવાર", "મંગળવારે", "मंगलवार"])
+            if not is_avail:
+                session.appointment_status = "requested"
+                session.appointment_slot = None
+                if is_tuesday:
+                    if lang == "gu":
+                        return (
+                            f"અમે ચોક્કસ આવવા માંગીએ છીએ {name_title}! પરંતુ મંગળવારે અમારા વર્કશોપમાં લાકડાની સીઝનિંગ અને મશીન મેન્ટેનન્સ રહે છે. 🪵⚙️\n\n"
+                            f"શું અમે *બુધવારે* અથવા આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* તમારી ફ્રી લેઝર માપણી માટે આવીએ? 📐"
+                        )
+                    elif lang == "hi":
+                        return (
+                            f"हम ज़रूर आना चाहेंगे {name_title}! लेकिन मंगलवार को हमारे वर्कशॉप में लकड़ी की सीजनिंग और मशीनों का मेंटेनेंस रहता है। 🪵⚙️\n\n"
+                            f"क्या हम *बुधवार* को या इस *शनिवार सुबह 11:30 बजे* अथवा *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट तय कर लें? 📐"
+                        )
+                    return (
+                        f"We would love to visit {name_title}! However, on Tuesdays our workshop is dedicated to timber seasoning and machinery maintenance. 🪵⚙️\n\n"
+                        f"Could we schedule your free measurement visit on *Wednesday* or this *Saturday at 11:30 AM* / *Sunday at 4:00 PM* instead? 📐"
+                    )
+                else:
+                    return avail_reason
+
             session.appointment_status = "confirmed"
             slot_name = session.appointment_slot or ("શનિવારે સવારે 11:30 વાગ્યે" if lang == "gu" else ("शनिवार सुबह 11:30 बजे" if lang == "hi" else "Saturday at 11:30 AM"))
             project_name = session.project_type or ("કસ્ટમ ફર્નિચર" if lang == "gu" else ("कस्टम फर्नीचर" if lang == "hi" else "custom woodwork"))
@@ -2035,18 +2876,40 @@ class CarpenterAgent:
                 )
 
         # 3. Customer agreed to schedule a visit or affirmed visit offer ("Haa aa jaiye", "Sure", "Saturday 11:30", "sunday 1:00 PM")
-        if (user_is_scheduling or user_is_affirming or has_affirming_phrase) and session.appointment_status != "confirmed":
+        if (user_is_scheduling or user_is_affirming or has_affirming_phrase or is_slot_selection) and session.appointment_status != "confirmed":
             session.appointment_status = "requested"
             c_slot = parse_custom_slot_time(user_text, lang)
             if c_slot:
                 session.appointment_slot = c_slot
             elif not session.appointment_slot:
-                if any(w in text_lower for w in ["sunday", "રવિવાર", "रविवार", "4 pm", "સાંજે", "शામ"]):
+                if any(w in text_lower for w in ["sunday", "રવિવાર", "रविवार", "4 pm", "સાંજે", "શામ"]):
                     session.appointment_slot = "રવિવારે સાંજે 4:00 વાગ્યે (Sunday 4:00 PM)" if lang == "gu" else ("रविवार शाम 4:00 बजे (Sunday 4:00 PM)" if lang == "hi" else "Sunday at 4:00 PM")
                 else:
                     session.appointment_slot = "શનિવારે સવારે 11:30 વાગ્યે (Saturday 11:30 AM)" if lang == "gu" else ("शनिवार सुबह 11:30 बजे (Saturday 11:30 AM)" if lang == "hi" else "Saturday at 11:30 AM")
 
             slot_name = session.appointment_slot
+            is_avail, avail_reason = appointment_engine.validate_slot_availability(slot_name, getattr(session, "phone_number", None))
+            is_tuesday = any(w in (slot_name or "").lower() for w in ["tuesday", "tue", "મંગળવાર", "મંગળવારે", "मंगलवार"])
+            if not is_avail:
+                session.appointment_slot = None
+                if is_tuesday:
+                    if lang == "gu":
+                        return (
+                            f"અમે ચોક્કસ આવવા માંગીએ છીએ {name_title}! પરંતુ મંગળવારે અમારા વર્કશોપમાં લાકડાની સીઝનિંગ અને મશીન મેન્ટેનન્સ રહે છે. 🪵⚙️\n\n"
+                            f"શું અમે *બુધવારે* અથવા આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* તમારી ફ્રી લેઝર માપણી માટે આવીએ? 📐"
+                        )
+                    elif lang == "hi":
+                        return (
+                            f"हम ज़रूर आना चाहेंगे {name_title}! लेकिन मंगलवार को हमारे वर्कशॉप में लकड़ी की सीजनिंग और मशीनों का मेंटेनेंस रहता है। 🪵⚙️\n\n"
+                            f"क्या हम *बुधवार* को या इस *शनिवार सुबह 11:30 बजे* अथवा *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट तय कर लें? 📐"
+                        )
+                    return (
+                        f"We would love to visit {name_title}! However, on Tuesdays our workshop is dedicated to timber seasoning and machinery maintenance. 🪵⚙️\n\n"
+                        f"Could we schedule your free measurement visit on *Wednesday* or this *Saturday at 11:30 AM* / *Sunday at 4:00 PM* instead? 📐"
+                    )
+                else:
+                    return avail_reason
+
             project_context = f" ({session.project_type})" if session.project_type else ""
 
             alt_hint_en = ""
@@ -2083,9 +2946,19 @@ class CarpenterAgent:
                 f"Our master carpenter team will bring laser measurement tools and physical wood/PU finish swatches{project_context}! 📐🪵"
             )
 
-        # Check if customer has a new carpentry inquiry (even after appointment requested or confirmed)
-        has_carpentry_inquiry = bool(re.search(r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|ply|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish)\b", text_lower)) or any(
-            q in text_lower for q in ["price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "quote", "quotation", "બજેટ", "ખર્ચ", "ભાવ", "કિંમત", "बजट", "खर्च", "ભાવ"]
+        # Check if customer has a new carpentry / material / design inquiry (even after appointment requested or confirmed)
+        has_carpentry_inquiry = bool(
+            re.search(
+                r"\b(?:bed|beds|palang|king|queen|hydraulic|cabinet|cabinets|cabinate|cabinates|wardrobe|cupboard|almirah|kabaat|sofa|sofas|chair|chairs|khurshi|kursi|table|mej|dining|kitchen|rasoi|door|doors|darwaza|window|windows|khidki|bari|mandir|temple|pooja|tv unit|bookshelf|ply|marine ply|teak|sheesham|sagwan|laminate|acrylic|pu polish|material|meatrial|matrial|metrial|meterial|wood|timber|finish|finishes|polish|veneer|sample|samples|swatch|swatches|design|designs|color|colour|બારી|દરવાજો|કબાટ|પલંગ|સોફા|ખુરશી|ટેબલ|રસોઈ|મંદિર|લાકડું|સાગવાન|મરીન|પ્લાય|લેમિનેટ|મટિરિયલ|દરવાજા|अलमारी|पलंग|सोफा|कुर्सी|मेज|डाइनिंग|रसोई|किचन|मंदिर|खिड़की|लकड़ी|सागवान|प्लाई|लैमिनेट|मटेरियल)\b",
+                text_lower,
+            )
+        ) or any(
+            q in text_lower for q in [
+                "price", "cost", "rate", "bhav", "kitna", "ketla", "final price", "last price", "discount", "quote", "quotation",
+                "which is better", "which is best", "which one is better", "which wood", "which ply", "which material",
+                "બજેટ", "ખર્ચ", "ભાવ", "કિંમત", "કયું સારું", "કઈ લાકડું",
+                "बजट", "खर्च", "भाव", "दाम", "कीमत", "कौन सा अच्छा", "कौनसा अच्छा", "कौन सी लकड़ी", "कौन सा बढ़िया"
+            ]
         ) or is_cannot_send_photo(text_lower)
 
         # 3b. Follow-up reminder if appointment already requested but address pending (and not asking about new carpentry items)
@@ -2094,6 +2967,23 @@ class CarpenterAgent:
             if c_slot_req:
                 session.appointment_slot = c_slot_req
             slot_name = session.appointment_slot or ("શનિવારે સવારે 11:30 વાગ્યે" if lang == "gu" else ("शनिवार सुबह 11:30 बजे" if lang == "hi" else "Saturday at 11:30 AM"))
+            is_avail, avail_reason = appointment_engine.validate_slot_availability(slot_name, getattr(session, "phone_number", None))
+            if not is_avail:
+                session.appointment_slot = None
+                if lang == "gu":
+                    return (
+                        f"અમે ચોક્કસ આવવા માંગીએ છીએ {name_title}! પરંતુ મંગળવારે અમારા વર્કશોપમાં લાકડાની સીઝનિંગ અને મશીન મેન્ટેનન્સ રહે છે. 🪵⚙️\n\n"
+                        f"શું અમે *બુધવારે* અથવા આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* તમારી ફ્રી લેઝર માપણી માટે આવીએ? 📐"
+                    )
+                elif lang == "hi":
+                    return (
+                        f"हम ज़रूर आना चाहेंगे {name_title}! लेकिन मंगलवार को हमारे वर्कशॉप में लकड़ी की सीजनिंग और मशीनों का मेंटेनेंस रहता है। 🪵⚙️\n\n"
+                        f"क्या हम *बुधवार* को या इस *शनिवार सुबह 11:30 बजे* अथवा *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट तय कर लें? 📐"
+                    )
+                return (
+                    f"We would love to visit {name_title}! However, on Tuesdays our workshop is dedicated to timber seasoning and machinery maintenance. 🪵⚙️\n\n"
+                    f"Could we schedule your free measurement visit on *Wednesday* or this *Saturday at 11:30 AM* / *Sunday at 4:00 PM* instead? 📐"
+                )
             if lang == "gu":
                 return (
                     f"જી! અમે તમારી મુલાકાત માટે *{slot_name}* નો સમય ધ્યાનમાં લીધો છે. 📅✨\n\n"
@@ -2109,8 +2999,67 @@ class CarpenterAgent:
                 f"Please share your complete address (Flat/House No., Society/Apartment name) and nearest landmark so our team can arrive on time! 📍"
             )
 
-        # 3c. Reassurance if appointment already confirmed (ONLY when not asking about new carpentry items)
-        if session.appointment_status == "confirmed" and not has_carpentry_inquiry:
+        # 3c-1. Rescheduling a confirmed appointment when customer asks for a new time or slot
+        c_slot_resched = parse_custom_slot_time(user_text, lang)
+        if session.appointment_status == "confirmed" and c_slot_resched and not has_carpentry_inquiry:
+            is_avail, avail_reason = appointment_engine.validate_slot_availability(c_slot_resched, getattr(session, "phone_number", None))
+            is_tuesday = any(w in c_slot_resched.lower() for w in ["tuesday", "tue", "મંગળવાર", "મંગળવારે", "मंगलवार"])
+            if not is_avail:
+                if is_tuesday:
+                    if lang == "gu":
+                        return (
+                            f"અમે ચોક્કસ સમય બદલવા માંગીએ છીએ {name_title}! પરંતુ મંગળવારે અમારા વર્કશોપમાં લાકડાની સીઝનિંગ અને મશીન મેન્ટેનન્સ રહે છે. 🪵⚙️\n\n"
+                            f"શું અમે *બુધવારે* અથવા આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* મુલાકાત ગોઠવીએ? 📐"
+                        )
+                    elif lang == "hi":
+                        return (
+                            f"हम ज़रूर समय बदलना चाहेंगे {name_title}! लेकिन मंगलवार को वर्कशॉप में मशीनों का मेंटेनेंस रहता है। 🪵⚙️\n\n"
+                            f"क्या हम *बुधवार* को या इस *शनिवार सुबह 11:30 बजे* अथवा *रविवार शाम 4:00 बजे* विज़िट रख लें? 📐"
+                        )
+                    return (
+                        f"We would love to reschedule {name_title}! However, on Tuesdays our workshop is dedicated to timber seasoning and machinery maintenance. 🪵⚙️\n\n"
+                        f"Could we schedule your visit on *Wednesday* or this *Saturday at 11:30 AM* / *Sunday at 4:00 PM* instead? 📐"
+                    )
+                else:
+                    if lang == "gu":
+                        return f"માફ કરશો {name_title}, *{c_slot_resched}* નો સ્લોટ પહેલેથી બુક થયેલો છે. શું આપણે બીજા કોઈ સમયે મળી શકીએ?"
+                    elif lang == "hi":
+                        return f"क्षमा करें {name_title}, *{c_slot_resched}* का स्लॉट पहले से बुक है। क्या हम किसी और समय विज़िट रख सकते हैं?"
+                    return f"Sorry {name_title}, the slot *{c_slot_resched}* is already fully booked. Could we reschedule for another time?"
+
+            # Slot is available! Reschedule visit
+            session.appointment_slot = c_slot_resched
+            if getattr(session, "phone_number", None):
+                try:
+                    appointment_engine.reschedule_visit(session.phone_number, c_slot_resched)
+                except Exception as ex:
+                    logger.warning(f"Error rescheduling appointment in engine: {ex}")
+
+            addr_str = f" at *{session.site_address}*" if session.site_address else ""
+            if lang == "gu":
+                return (
+                    f"તમારો વિઝિટનો સમય બદલાઈ ગયો છે, {name_title}! 📅✨ તમારી નવી મુલાકાત *{c_slot_resched}*{addr_str} માટે કન્ફર્મ થઈ ગઈ છે.\n\n"
+                    f"અમારી ટીમ સમયસર પહોંચી જશે. મળીએ છીએ! 🪵📐"
+                )
+            elif lang == "hi":
+                return (
+                    f"आपकी विज़िट का समय अपडेट कर दिया गया है, {name_title}! 📅✨ आपकी नई विज़िट *{c_slot_resched}*{addr_str} के लिए पक्की कर दी गई है।\n\n"
+                    f"हमारी टीम समय पर पहुंचेगी। मिलते हैं! 🪵📐"
+                )
+            return (
+                f"Your site visit has been rescheduled, {name_title}! 📅✨ We have updated your appointment to *{c_slot_resched}*{addr_str}.\n\n"
+                f"Our master carpenter team will arrive on time with laser measurement tools and material samples. Looking forward to meeting you! 🪵📐"
+            )
+
+        # 3c. Reassurance if appointment already confirmed (ONLY when customer is checking booking status, NOT asking about carpentry/materials)
+        is_checking_visit_status = any(
+            b in text_lower for b in [
+                "confirmed", "status", "are you coming", "will you come", "timing", "reach", "arrival",
+                "kab aao", "kab aaoge", "aane wale", "pukka", "pakka", "aavsho", "aavso", "kyare", "kyare aavsho",
+                "કન્ફર્મ", "આવશો", "ક્યારે આવશો", "કન્ફર્મ છે", "पक्की है", "कब आओगे", "आ रहे हो"
+            ]
+        ) or words.issubset({"ok", "okay", "done", "fine", "alright", "theek", "theek hai", "thik", "saras", "barabar", "સારું", "બરાબર", "ठीक है", "पक्का"})
+        if session.appointment_status == "confirmed" and not has_carpentry_inquiry and is_checking_visit_status:
             slot_name = session.appointment_slot or ("શનિવારે સવારે 11:30 વાગ્યે" if lang == "gu" else ("शनिवार सुबह 11:30 बजे" if lang == "hi" else "Saturday at 11:30 AM"))
             if lang == "gu":
                 return (
@@ -2127,6 +3076,241 @@ class CarpenterAgent:
                 f"Our team will call you 30 minutes before arrival. Feel free to share any photos or design ideas here anytime! 🪵✨"
             )
 
+
+        # 3b. Option Selection from Comparison Quote (e.g. '1', '2', '3', 'option 1', 'option 2', 'option 3', '6x4', '10x10')
+        comp_opts = getattr(session, "comparison_options", None) or []
+        if not comp_opts and session.dimensions and " or " in session.dimensions:
+            comp_opts = parse_all_dimension_options(session.dimensions)
+
+        current_msg_dims = parse_all_dimension_options(text_lower)
+        if len(current_msg_dims) < 2 and comp_opts and len(comp_opts) >= 2:
+            opt1 = comp_opts[0]
+            opt2 = comp_opts[1]
+            raw1 = opt1.get("raw", "").lower()
+            raw2 = opt2.get("raw", "").lower()
+
+            is_select_opt1 = (
+                text_lower.strip() in [
+                    "1", "[1]", "option 1", "opt 1", "choice 1", "select 1", "choose 1", "1st", "first", "first one",
+                    "pehla", "pehli", "pehla wala", "पहला", "पहला विकल्प", "પહેલું", "પહેલો", "પહેલો વિકલ્પ",
+                    "go with 1", "go with option 1", "select option 1", "choose option 1", "i choose 1", "take 1"
+                ]
+                or (raw1 and text_lower.strip() == raw1)
+                or (raw1 and raw1 in text_lower and any(w in text_lower for w in ["choose", "select", "final", "lock", "take", "go with", "પસંદ", "चुनें", "चाहिए"]))
+            )
+            is_select_opt2 = (
+                text_lower.strip() in [
+                    "2", "[2]", "option 2", "opt 2", "choice 2", "select 2", "choose 2", "2nd", "second", "second one",
+                    "dusra", "dusri", "dusra wala", "दूसरा", "दूसरा विकल्प", "બીજું", "બીજો", "બીજો વિકલ્પ",
+                    "go with 2", "go with option 2", "select option 2", "choose option 2", "i choose 2", "take 2"
+                ]
+                or (raw2 and text_lower.strip() == raw2)
+                or (raw2 and raw2 in text_lower and any(w in text_lower for w in ["choose", "select", "final", "lock", "take", "go with", "પસંદ", "चुनें", "चाहिए"]))
+            )
+            is_select_opt3 = (
+                text_lower.strip() in [
+                    "3", "[3]", "option 3", "opt 3", "choice 3", "select 3", "choose 3", "3rd", "third", "third one",
+                    "teesra", "ત્રીજું", "तीसरा", "visit", "laser visit", "book visit", "measurement visit"
+                ]
+                or "option 3" in text_lower
+                or "book visit" in text_lower
+                or "laser measurement" in text_lower
+            )
+
+            if is_select_opt1:
+                session.dimensions = opt1["raw"]
+                session.lead_status = "SPECIFICATION_CONFIRMED"
+                quote1 = calculate_turnkey_quote(session.project_type, opt1, lang)
+                sq1 = int(quote1.get("sqft", opt1.get("sqft", 0)))
+                p_name = session.project_type or "Custom Furniture"
+                l1 = int(opt1.get("length") or 0)
+                w1 = int(opt1.get("width") or 0)
+                dim_desc_en = f"{opt1['raw']} ft ({l1} ft Height × {w1} ft Width with 2 ft internal depth)" if (l1 and w1) else f"{opt1['raw']}"
+                dim_desc_hi = f"{opt1['raw']} फीट ({l1} फीट ऊंचाई × {w1} फीट चौड़ाई, 2 फीट गहराई)" if (l1 and w1) else f"{opt1['raw']}"
+                dim_desc_gu = f"{opt1['raw']} ફૂટ ({l1} ફૂટ ઊંચાઈ × {w1} ફૂટ પહોળાઈ, 2 ફૂટ ઊંડાઈ)" if (l1 and w1) else f"{opt1['raw']}"
+
+                tot1_lam = quote1.get("total_lam") or quote1.get("total", 0)
+                tot1_pu = quote1.get("total_pu") or int(round(tot1_lam * 1.27))
+                rate1_lam = quote1.get("rate_lam") or quote1.get("rate", 1380)
+                rate1_pu = quote1.get("rate_pu") or 1750
+
+                if lang == "gu":
+                    return (
+                        f"ઉત્તમ પસંદગી, {name_title}! અમે તમારા {p_name} માટે *વિકલ્પ 1: {opt1['raw']} ({sq1} ચોરસ ફૂટ)* નક્કી કરી લીધું છે. 🪵✨\n\n"
+                        f"📏 *ચોક્કસ માપ અને સ્પેસિફિકેશન*:\n"
+                        f"• માપ: {dim_desc_gu}\n"
+                        f"• કારકસ: 18mm IS 710 વોટરપ્રૂફ મરીન પ્લાય (BWP બોઇલિંગ વોટરપ્રૂફ)\n"
+                        f"• હાર્ડવેર: હેટીચ જર્મન સોફ્ટ-ક્લોઝ હિન્જીસ અને ટેલિસ્કોપિક ચેનલ્સ\n\n"
+                        f"💰 *ટર્ન-કી અંદાજિત કિંમત*:\n"
+                        f"• 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં: *₹{tot1_lam:,} નેટ* ({sq1} ચોરસ ફૂટ × ₹{rate1_lam}/ચોરસ ફૂટ)\n"
+                        f"• પ્રીમિયમ 4-કોટ PU પોલિશમાં: *₹{tot1_pu:,} નેટ* ({sq1} ચોરસ ફૂટ × ₹{rate1_pu}/ચોરસ ફૂટ)\n\n"
+                        f"આમાં મટિરિયલ, ફિટિંગ્સ, કારીગરી અને સાઇટ ફિટિંગ બધું આવી ગયું. વર્કશોપમાં {quote1['timeline']} લાગે છે.\n\n"
+                        f"દીવાલનું લેવલ અને સાચું માપ લેવા તથા ફિનિશ સેમ્પલ્સ જોવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* 15 મિનિટની ફ્રી માપણી માટે આવીએ? 📐🪵"
+                    )
+                elif lang == "hi":
+                    return (
+                        f"शानदार चयन, {name_title}! हमने आपके {p_name} के लिए *विकल्प 1: {opt1['raw']} ({sq1} स्क्वायर फीट)* फाइनल कर लिया है। 🪵✨\n\n"
+                        f"📏 *सटीक नाप और स्पेसिफिकेशन*:\n"
+                        f"• नाप: {dim_desc_hi}\n"
+                        f"• कारकस: 18mm IS 710 वाटरप्रूफ मरीन प्लाई (BWP 72-घंटे टेस्टेड)\n"
+                        f"• हार्डवेयर: हेटिच जर्मन सॉफ्ट-क्लोज़ फिटिंग्स\n\n"
+                        f"💰 *टर्न-की कोटेशन*:\n"
+                        f"• 1mm एंटी-स्क्रैच लैमिनेट में: *₹{tot1_lam:,} नेट* ({sq1} sq.ft × ₹{rate1_lam}/स्क्वायर फीट)\n"
+                        f"• प्रीमियम 4-कोट PU पॉलिश में: *₹{tot1_pu:,} नेट* ({sq1} sq.ft × ₹{rate1_pu}/स्क्वायर फीट)\n\n"
+                        f"इसमें पूरा रॉ मटेरियल, फिटिंग्स, डिलीवरी और ऑन-साइट फिटिंग शामिल है। वर्कशॉप में {quote1['timeline']} लगते हैं।\n\n"
+                        f"दीवार का सही नाप लेने और मटेरियल सैंपल देखने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट रख लें? 📐🪵"
+                    )
+                return (
+                    f"Excellent choice, {name_title}! We have locked in *Option 1: {opt1['raw']} ({sq1} sq.ft.)* for your {p_name}. 🪵✨\n\n"
+                    f"📏 *Finalized Measurement & Specs*:\n"
+                    f"• Dimensions: {dim_desc_en}\n"
+                    f"• Carcass: Calibrated 18mm IS 710 boiling-water-proof (BWP) marine ply\n"
+                    f"• Hardware: Hettich German soft-close hinges & channels\n\n"
+                    f"💰 *Turnkey Pricing*:\n"
+                    f"• In 1mm anti-scratch laminate: *₹{tot1_lam:,} net* ({sq1} sq.ft × ₹{rate1_lam}/sq.ft)\n"
+                    f"• In premium 4-coat Italian PU polish: *₹{tot1_pu:,} net* ({sq1} sq.ft × ₹{rate1_pu}/sq.ft)\n\n"
+                    f"This is turn-key all-inclusive of raw materials, German hardware, workshop carpentry, transport, and complete site fitting. Workshop completion takes {quote1['timeline']}.\n\n"
+                    f"Shall we arrange a free 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so our master craftsman can inspect wall levels and bring physical finish swatches? 📐🪵"
+                )
+
+            if is_select_opt2:
+                session.dimensions = opt2["raw"]
+                session.lead_status = "SPECIFICATION_CONFIRMED"
+                quote2 = calculate_turnkey_quote(session.project_type, opt2, lang)
+                sq2 = int(quote2.get("sqft", opt2.get("sqft", 0)))
+                p_name = session.project_type or "Custom Furniture"
+                tot2_lam = quote2.get("total_lam") or quote2.get("total", 0)
+                tot2_pu = quote2.get("total_pu") or int(round(tot2_lam * 1.27))
+                rate2_lam = quote2.get("rate_lam") or quote2.get("rate", 1380)
+                rate2_pu = quote2.get("rate_pu") or 1750
+                l2 = int(opt2.get("length") or 0)
+                w2 = int(opt2.get("width") or 0)
+                dim_desc_en = f"{opt2['raw']} ft ({l2} ft Height × {w2} ft Width with 2 ft internal depth)" if (l2 and w2) else f"{opt2['raw']}"
+                dim_desc_hi = f"{opt2['raw']} फीट ({l2} फीट ऊंचाई × {w2} फीट चौड़ाई, 2 फीट गहराई)" if (l2 and w2) else f"{opt2['raw']}"
+                dim_desc_gu = f"{opt2['raw']} ફૂટ ({l2} ફૂટ ઊંચાઈ × {w2} ફૂટ પહોળાઈ, 2 ફૂટ ઊંડાઈ)" if (l2 and w2) else f"{opt2['raw']}"
+
+                if lang == "gu":
+                    return (
+                        f"ઉત્તમ પસંદગી, {name_title}! અમે તમારા {p_name} માટે *વિકલ્પ 2: {opt2['raw']} ({sq2} ચોરસ ફૂટ)* નક્કી કરી લીધું છે. 🪵✨\n\n"
+                        f"📏 *ચોક્કસ માપ અને સ્પેસિફિકેશન*:\n"
+                        f"• માપ: {dim_desc_gu}\n"
+                        f"• કારકસ: 18mm IS 710 વોટરપ્રૂફ મરીન પ્લાય (BWP બોઇલિંગ વોટરપ્રૂફ)\n"
+                        f"• હાર્ડવેર: હેટીચ જર્મન સોફ્ટ-ક્લોઝ હિન્જીસ અને ટેલિસ્કોપિક ચેનલ્સ\n\n"
+                        f"💰 *ટર્ન-કી અંદાજિત કિંમત*:\n"
+                        f"• 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં: *₹{tot2_lam:,} નેટ* ({sq2} ચોરસ ફૂટ × ₹{rate2_lam}/ચોરસ ફૂટ)\n"
+                        f"• પ્રીમિયમ 4-કોટ PU પોલિશમાં: *₹{tot2_pu:,} નેટ* ({sq2} ચોરસ ફૂટ × ₹{rate2_pu}/ચોરસ ફૂટ)\n\n"
+                        f"આમાં મટિરિયલ, ફિટિંગ્સ, કારીગરી અને સાઇટ ફિટિંગ બધું આવી ગયું. વર્કશોપમાં {quote2['timeline']} લાગે છે.\n\n"
+                        f"દીવાલનું લેવલ અને સાચું માપ લેવા તથા ફિનિશ સેમ્પલ્સ જોવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* 15 મિનિટની ફ્રી માપણી માટે આવીએ? 📐🪵"
+                    )
+                elif lang == "hi":
+                    return (
+                        f"शानदार चयन, {name_title}! हमने आपके {p_name} के लिए *विकल्प 2: {opt2['raw']} ({sq2} स्क्वायर फीट)* फाइनल कर लिया है। 🪵✨\n\n"
+                        f"📏 *सटीक नाप और स्पेसिफिकेशन*:\n"
+                        f"• नाप: {dim_desc_hi}\n"
+                        f"• कारकस: 18mm IS 710 वाटरप्रूफ मरीन प्लाई (BWP 72-घंटे टेस्टेड)\n"
+                        f"• हार्डवेयर: हेटिच जर्मन सॉफ्ट-क्लोज़ फिटिंग्स\n\n"
+                        f"💰 *टर्न-की कोटेशन*:\n"
+                        f"• 1mm एंटी-स्क्रैच लैमिनेट में: *₹{tot2_lam:,} नेट* ({sq2} sq.ft × ₹{rate2_lam}/स्क्वायर फीट)\n"
+                        f"• प्रीमियम 4-कोट PU पॉलिश में: *₹{tot2_pu:,} नेट* ({sq2} sq.ft × ₹{rate2_pu}/स्क्वायर फीट)\n\n"
+                        f"इसमें पूरा रॉ मटेरियल, फिटिंग्स, डिलीवरी और ऑन-साइट फिटिंग शामिल है। वर्कशॉप में {quote2['timeline']} लगते हैं।\n\n"
+                        f"दीवार का सही नाप लेने और मटेरियल सैंपल देखने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट रख लें? 📐🪵"
+                    )
+                return (
+                    f"Excellent choice, {name_title}! We have locked in *Option 2: {opt2['raw']} ({sq2} sq.ft.)* for your {p_name}. 🪵✨\n\n"
+                    f"📏 *Finalized Measurement & Specs*:\n"
+                    f"• Dimensions: {dim_desc_en}\n"
+                    f"• Carcass: Calibrated 18mm IS 710 boiling-water-proof (BWP) marine ply\n"
+                    f"• Hardware: Hettich German soft-close hinges & channels\n\n"
+                    f"💰 *Turnkey Pricing*:\n"
+                    f"• In 1mm anti-scratch laminate: *₹{tot2_lam:,} net* ({sq2} sq.ft × ₹{rate2_lam}/sq.ft)\n"
+                    f"• In premium 4-coat Italian PU polish: *₹{tot2_pu:,} net* ({sq2} sq.ft × ₹{rate2_pu}/sq.ft)\n\n"
+                    f"This is turn-key all-inclusive of raw materials, German hardware, workshop carpentry, transport, and complete site fitting. Workshop completion takes {quote2['timeline']}.\n\n"
+                    f"Shall we arrange a free 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so our master craftsman can inspect wall levels and bring physical finish swatches? 📐🪵"
+                )
+
+            if is_select_opt3:
+                session.appointment_status = "requested"
+                session.lead_status = "SITE_VISIT_REQUESTED"
+                if lang == "gu":
+                    return (
+                        f"ખૂબ સરસ, {name_title}! અમારા માસ્ટર કારીગર લેસર માપણી સાધનો સાથે તમારી સાઇટની રૂબરૂ મુલાકાત લેશે જેથી દીવાલનું લેવલ, સ્કીર્ટિંગ અને સ્વિચબોર્ડનું સાચું માપ મળી શકે. 📐🪵\n\n"
+                        f"શું આપણે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* 15 મિનિટની ફ્રી મુલાકાત ફિક્સ કરીએ?"
+                    )
+                elif lang == "hi":
+                    return (
+                        f"बहुत बढ़िया, {name_title}! हमारे मास्टर कारीगर लेज़र नाप टूल्स और मटेरियल सैंपल्स के साथ आपकी साइट का सटीक मुआयना करेंगे। 📐🪵\n\n"
+                        f"क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट फाइनल कर लें?"
+                    )
+                return (
+                    f"Wonderful, {name_title}! Our master craftsman will visit your site with laser measurement tools and physical material samples to measure your exact wall space, skirting, and switchboard clearances. 📐🪵\n\n"
+                    f"Shall we lock in this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* for your free 15-minute visit?"
+                )
+
+        # 3c. Unit Confirmation Handler (e.g. customer replies "feet", "ft", "in feet", "inches", "mm", "ha feet")
+        unit_confirm_tokens = {
+            "feet", "ft", "foot", "inch", "inches", "in", "mm", "meter", "meters", "m",
+            "ફૂટ", "ફીટ", "फुट", "फीट"
+        }
+        is_unit_confirm = (
+            bool(words.intersection(unit_confirm_tokens))
+            or any(u in text_lower for u in ["in feet", "yes in feet", "ha feet", "haan feet", "yes feet", "it is feet", "feet me", "feet ma"])
+        ) and len(words) <= 5 and bool(session.dimensions) and (" or " not in session.dimensions)
+
+        if is_unit_confirm:
+            session.unit_confirmed = True
+            d_info = parse_dimension_details(session.dimensions, f"{session.dimensions} {text_lower}")
+            l = int(d_info.get("length") or 10)
+            w = int(d_info.get("width") or 10)
+            u = d_info.get("unit") or "ft"
+            sq = int(d_info.get("sqft") or (l * w))
+            quote = calculate_turnkey_quote(session.project_type, d_info, lang)
+            p_name = session.project_type or "Custom Furniture"
+            tot_lam = quote.get("total_lam") or quote.get("total", 0)
+            tot_pu = quote.get("total_pu") or int(round(tot_lam * 1.27))
+            rate_lam = quote.get("rate_lam") or quote.get("rate", 1380)
+            rate_pu = quote.get("rate_pu") or 1750
+
+            if lang == "gu":
+                return (
+                    f"આભાર {name_title}! માપનું યુનિટ *ફૂટ (Feet)* કન્ફર્મ થઈ ગયું છે. 🪵✨\n\n"
+                    f"📏 *કન્ફર્મ માપ અને ક્ષેત્રફળ*:\n"
+                    f"• ઊંચાઈ (Height): {l} ફૂટ\n"
+                    f"• પહોળાઈ (Width): {w} ફૂટ\n"
+                    f"• યુનિટ: ફૂટ (Feet) *(કન્ફર્મ)*\n"
+                    f"• ગણતરી કરેલ ક્ષેત્રફળ: {l} ફૂટ (ઊંચાઈ) × {w} ફૂટ (પહોળાઈ) = *{sq} ચોરસ ફૂટ* (પ્રમાણભૂત 2 ફૂટ ઊંડાઈ)\n\n"
+                    f"💰 *ટર્ન-કી અંદાજિત કિંમત ({sq} ચોરસ ફૂટ માટે)*:\n"
+                    f"• 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં: *₹{tot_lam:,} નેટ* ({sq} ચોરસ ફૂટ × ₹{rate_lam}/ચોરસ ફૂટ)\n"
+                    f"• પ્રીમિયમ 4-કોટ PU પોલિશમાં: *₹{tot_pu:,} નેટ* ({sq} ચોરસ ફૂટ × ₹{rate_pu}/ચોરસ ફૂટ)\n\n"
+                    f"આમાં મટિરિયલ, ફિટિંગ્સ, કારીગરી અને સાઇટ ફિટિંગ બધું આવી ગયું.\n\n"
+                    f"દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
+                )
+            elif lang == "hi":
+                return (
+                    f"धन्यवाद {name_title}! नाप का यूनिट *फीट (Feet)* पुष्ट हो गया है। 🪵✨\n\n"
+                    f"📏 *कन्फर्म नाप और क्षेत्रफल*:\n"
+                    f"• ऊंचाई (Height): {l} ft\n"
+                    f"• चौड़ाई (Width): {w} ft\n"
+                    f"• यूनिट: Feet (ft) *(पुष्ट)*\n"
+                    f"• निकाला गया क्षेत्रफल: {l} ft (Height) × {w} ft (Width) = *{sq} sq.ft.* (मानक 2 फीट गहराई)\n\n"
+                    f"💰 *टर्न-की कोटेशन ({sq} sq.ft के लिए)*:\n"
+                    f"• 1mm एंटी-स्क्रैच लैमिनेट में: *₹{tot_lam:,} नेट* ({sq} sq.ft × ₹{rate_lam}/स्क्वायर फीट)\n"
+                    f"• प्रीमियम 4-कोट PU पॉलिश में: *₹{tot_pu:,} नेट* ({sq} sq.ft × ₹{rate_pu}/स्क्वायर फीट)\n\n"
+                    f"इसमें पूरा रॉ मटेरियल, फिटिंग्स, डिलीवरी और ऑन-साइट फिटिंग शामिल है।\n\n"
+                    f"दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री विज़िट रख लें? 📐🪵"
+                )
+            return (
+                f"Thank you, {name_title}! We have confirmed the measurement unit as *Feet (ft)*. 🪵✨\n\n"
+                f"📏 *Confirmed Measurements & Calculated Area*:\n"
+                f"• Height: {l} ft\n"
+                f"• Width: {w} ft\n"
+                f"• Unit: Feet (ft) *(Confirmed)*\n"
+                f"• Calculated Area: {l} ft (Height) × {w} ft (Width) = *{sq} sq.ft.* (Standard 2 ft internal depth)\n\n"
+                f"💰 *Turnkey Quotation (Calculated for {sq} sq. ft)*:\n"
+                f"• In 1mm anti-scratch laminate: *₹{tot_lam:,} net* ({sq} sq.ft × ₹{rate_lam}/sq.ft)\n"
+                f"• In premium 4-coat Italian PU polish: *₹{tot_pu:,} net* ({sq} sq.ft × ₹{rate_pu}/sq.ft)\n\n"
+                f"This is turn-key all-inclusive of 18mm IS 710 marine ply, Hettich German soft-close fittings, transport, and complete site fitting.\n\n"
+                f"Shall we arrange a free 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so our master craftsman can inspect wall levels and bring physical finish swatches? 📐🪵"
+            )
 
         # 4. Greetings & Initial Discovery
         greetings = {"hi", "hello", "hey", "namaste", "start", "greetings", "kemcho", "kem cho", "કેમ છો", "નમસ્તે", "પ્રણામ", "नमस्ते", "प्रणाम", "राधे राधे", "जय श्री कृष्णा"}
@@ -2399,62 +3583,328 @@ class CarpenterAgent:
         is_current_bargaining_intent = (has_new_budget_number or has_bargaining_words) and not (
             user_is_affirming or bool(words.intersection(affirmative_words)) or has_affirming_phrase
         )
-        if is_current_bargaining_intent:
+        if is_current_bargaining_intent and not (session.project_type and " & " in session.project_type):
             return generate_bargaining_response(session, session.customer_budget, user_text)
 
-        # 6. Customer provided Dimensions & Requirements -> Approximate Budget, Timeline in Days, then Slot Booking
-        has_dimensions = bool(session.dimensions) or bool(
-            re.search(r"(\d+(?:\.\d+)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower)
-            or re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|સોફા|સોફો|सोफा|સીટર|सीटर)\b", text_lower)
-            or any(w in text_lower for w in ["seater", "સીટર", "सीटर", "king size", "queen size", "feet", "inch", "l-shape", "l shape"])
+        # 5d. Master Carpenter Consultative Guidance & Education (Materials, Comparisons, Measurements)
+        # 7a. Consultative Guidance: Plywood vs MDF
+        is_ply_vs_mdf = any(
+            k in text_lower for k in [
+                "plywood or mdf", "mdf or plywood", "ply vs mdf", "mdf vs ply",
+                "plywood vs mdf", "mdf or ply", "ply or mdf",
+                "પ્લાય કે mdf", "પ્લાયવુડ કે mdf", "પ્લાય કે એમડીએફ",
+                "प्लाई या mdf", "प्लाईवुड या mdf", "प्लाई या एमडीएफ"
+            ]
         )
+        if is_ply_vs_mdf:
+            return compare_materials("bwp_marine_plywood", "mdf", lang)
+
+        # 7b. Consultative Guidance: Which wood or material is best / good (supports typos like meatrial, matrial)
+        is_which_wood = any(
+            k in text_lower for k in [
+                "which wood", "best wood", "good wood", "wood is good", "wood is best", "wood to choose",
+                "which material", "best material", "good material", "material is best", "material is good",
+                "which meatrial", "best meatrial", "good meatrial", "meatrial is best", "meatrial is good",
+                "which matrial", "best matrial", "good matrial", "matrial is best", "matrial is good",
+                "which metrial", "best metrial", "good metrial", "metrial is best", "metrial is good",
+                "suggest material", "recommend material", "what material", "what meatrial",
+                "કયું લાકડું સારું", "ક્યું લાકડું", "કયું લાકડું", "કોઈ લાકડું", "કોઈ લાકડુ", "સારી લાકડી", "સારું લાકડું",
+                "કયું મટિરિયલ", "ક્યું મટીરીયલ", "સારું મટિરિયલ", "મટિરિયલ સારું",
+                "कौन सी लकड़ी", "कौनसी लकड़ी", "लकड़ी अच्छी", "लकड़ी बढ़िया", "लकड़ी कौन सी", "which ply", "konsi ply", "konsa wood",
+                "कौन सा मटेरियल", "कौनसा मटेरियल", "मटेरियल अच्छा", "मटेरियल बढ़िया", "कौन सा माल"
+            ]
+        ) and not is_final_price_inquiry
+        if not is_which_wood and any(m in text_lower for m in ["material", "meatrial", "matrial", "metrial", "meterial", "wood", "ply", "લાકડું", "મટિરિયલ", "लकड़ी", "मटेरियल"]):
+            if any(w in text_lower for w in ["which", "what", "best", "good", "better", "suggest", "recommend", "કયું", "સારું", "કઈ", "कौन", "अच्छा", "बढ़िया"]):
+                is_which_wood = True
+
+        if is_which_wood:
+            conf_reminder_en = f"\n\n*(And during our visit on *{session.appointment_slot}*, our team will bring physical wood swatches and laminate samples so you can touch and compare them in person! 🪵📐)*" if session.appointment_status == "confirmed" else "\n\nWhich room or furniture piece are you planning right now? 😊"
+            conf_reminder_hi = f"\n\n*(और इस *{session.appointment_slot}* की विज़िट में हमारी टीम सागवान, शीशम, मरीन प्लाई और लैमिनेट के असली सैंपल्स साथ लाएगी ताकि आप खुद देखकर पसंद कर सकें! 🪵📐)*" if session.appointment_status == "confirmed" else "\n\nआप किस कमरे के लिए क्या बनवाना चाहते हैं? 😊"
+            conf_reminder_gu = f"\n\n*(અને આ *{session.appointment_slot}* ની મુલાકાતમાં અમારી ટીમ સાગ, શીશમ, મરીન પ્લાય અને લેમિનેટના અસલી સેમ્પલ્સ તમારી સાઇટ પર સાથે જ લાવશે જેથી તમે રૂબરૂ જોઈ શકો! 🪵📐)*" if session.appointment_status == "confirmed" else "\n\nતમે કયા રૂમ માટે અને શું બનાવવા માંગો છો? 😊"
+
+            if lang == "gu":
+                return (
+                    "ઉત્તમ સવાલ! લાકડા અને મટિરિયલની સાચી પસંદગી તમારી જગ્યા અને ઉપયોગ પર આધાર રાખે છે: 🪵\n\n"
+                    "1. *સોલિડ સાગવાન (CP Teak)*: કુદરતી તેલથી ભરપૂર, ઊધઈ સામે અત્યંત મજબૂત કુદરતી પ્રતિકાર, આજીવન ચાલતા મેઈન દરવાજા, પૂજા મંદિર અને હેરિટેજ ફર્નિચર માટે શ્રેષ્ઠ.\n"
+                    "2. *સોલિડ શીશમ (Rosewood)*: ખૂબ વજનદાર અને મજબૂત, ડાર્ક-લાઈટ રેસા વાળું, સોફા અને ડાઇનિંગ ટેબલ માટે ઉત્તમ.\n"
+                    "3. *IS 710 BWP મરીન પ્લાય + 1mm લેમિનેટ*: 72 કલાક ઉકળતા પાણીમાં પણ ન બગડે તેવી બોઈલિંગ વોટરપ્રૂફ શક્તિ, ક્યારેય વળતું નથી, મોડ્યુલર કિચન અને બેડરૂમ કબાટ માટે સૌથી સરળ મેન્ટેનન્સ વાળો વિકલ્પ!"
+                    f"{conf_reminder_gu}"
+                )
+            elif lang == "hi":
+                return (
+                    "बहुत ही सही सवाल! लकड़ी और मटेरियल का सही चुनाव इस बात पर निर्भर करता है कि आप इसे किस कमरे और किस काम के लिए बनवा रहे हैं: 🪵\n\n"
+                    "1. *सॉलिड सागवान (CP Teak)*: अपने प्राकृतिक तेलों के कारण दीमक के प्रति अत्यधिक प्राकृतिक प्रतिरोधी, मुख्य दरवाजों, पूजा मंदिर और पीढ़ियों तक चलने वाले फर्नीचर के लिए सबसे उत्तम।\n"
+                    "2. *सॉलिड शीशम*: बहुत मजबूत और भारी लकड़ी जिसमें सुंदर प्राकृतिक धारियां होती हैं। सोफा सेट, डाइनिंग टेबल और बेड के लिए बेहतरीन।\n"
+                    "3. *IS 710 BWP मरीन प्लाई + 1mm लैमिनेट*: 72 घंटे उबलते पानी में भी खराब न होने वाली ताकत, मॉड्युलर किचन और बेडरूम अलमारी के लिए सबसे टिकाऊ और कम देखरेख वाला विकल्प!"
+                    f"{conf_reminder_hi}"
+                )
+            return (
+                "Excellent question! Choosing the right wood and material depends on the room and how heavily it will be used: 🪵\n\n"
+                "1. *Solid Teak Wood (CP Sagwan)*: Naturally rich in protective oils, exceptionally termite-resistant, ideal for main doors, sacred mandirs, and heirloom dining sets.\n"
+                "2. *Solid Sheesham (Indian Rosewood)*: Very dense, heavy timber with distinguished high-contrast grain. Perfect for sturdy 3-seater sofas and heavy bed frames.\n"
+                "3. *IS 710 BWP Marine Plywood + 1mm Laminate*: 72-hour boiling water proof, zero warping, making it the most practical, zero-hassle choice for modular kitchens and bedroom wardrobes."
+                f"{conf_reminder_en}"
+            )
+
+        # 7b2. Consultative Guidance: Customer asks How to measure (kitchen, wardrobe, space)
+        is_how_to_measure = any(
+            k in text_lower for k in [
+                "how can i measure", "how to measure", "how do i measure", "how can we measure",
+                "how to take measurement", "how to take measurements", "how to measure kitchen",
+                "how to measure wardrobe", "measurement guide", "measuring guide", "how to take dimensions",
+                "how to calculate size", "guide to measure", "how to measure size", "take measurement",
+                "માપ કેવી રીતે લેવું", "નાપ કેવી રીતે લેવું", "કેવી રીતે માપ લેવાય", "કેવી રીતે નાપ લેવું", "માપ કેમ લેવું",
+                "નાપ કેમ લેવાય", "માપ કઈ રીતે લેવું",
+                "नाप कैसे लें", "नाप कैसे लेते हैं", "मेजरमेंट कैसे करें", "नाप कैसे नापें", "किचन का नाप कैसे लें",
+                "नाप कैसे लिया जाता है", "नाप कैसे निकालें"
+            ]
+        )
+        if is_how_to_measure:
+            return get_measurement_guide(session.project_type, lang)
+
+        # 7c. Consultative Guidance: Customer does not know measurements
+        is_no_dimensions = any(
+            k in text_lower for k in [
+                "don't know measurement", "dont know measurement", "no measurement", "don't know size",
+                "dont know size", "no idea of size", "no idea about size", "not sure about size",
+                "don't have size", "dont have size", "no measurements", "don't know measurements", "dont know measurements",
+                "માપ નથી ખબર", "સાઇઝ નથી ખબર", "માપ ખબર નથી", "નાપ નથી ખબર", "સાંઈઝ ખબર નથી", "નાપ નથી",
+                "નાપનું ધ્યાન નથી", "નાપ નથી જાણતો", "નાપ નથી જાણતી",
+                "नाप नहीं पता", "साइज़ नहीं पता", "नाप का अंदाज़ा नहीं", "नाप नहीं है", "साइज नहीं मालूम", "नाप का पता नहीं", "माप नथी"
+            ]
+        )
+        if is_no_dimensions:
+            if lang == "gu":
+                return (
+                    f"બિલકુલ ચિંતા કરશો નહીં {name_title}! માપની ચિંતા તમારે કરવાની જરૂર નથી. 📏\n\n"
+                    f"સામાન્ય સ્ટાન્ડર્ડ માપનો ખ્યાલ:\n"
+                    f"• કબાટ/વોર્ડરોબ: ૭ ફૂટ ઊંચાઈ અને ૪ થી ૮ ફૂટ પહોળાઈ (આશરે ૨૮ થી ૫૬ ચોરસ ફૂટ)\n"
+                    f"• પલંગ: ક્વીન સાઇઝ (૫ x ૬.૫ ફૂટ) અને કિંગ સાઇઝ (૬ x ૬.૫ ફૂટ)\n"
+                    f"• સોફા: ૩-સીટર આશરે ૬.૫ ફૂટ, ૫-સીટર (3+1+1) આશરે ૧૦-૧૨ ફૂટ\n\n"
+                    f"સૌથી શ્રેષ્ઠ બાબત એ છે કે અમારી માસ્ટર કારીગર ટીમ અમદાવાદમાં તમારા ઘરે આવીને *૧૦૦% ફ્રી લેઝર માપણી* કરી આપશે અને સાથે સાગવાન/મરીન પ્લાય તથા ફિનિશના અસલી સેમ્પલ્સ પણ બતાવશે! 📐🪵\n\n"
+                    f"શું અમે આ *શનિવારે સવારે ૧૧:૩૦ વાગ્યે* કે *રવિવારે સાંજે ૪:૦૦ વાગ્યે* ફ્રી માપણી મુલાકાત ગોઠવીએ? 😊"
+                )
+            elif lang == "hi":
+                return (
+                    f"बिल्कुल चिंता मत कीजिए {name_title}! नाप की चिंता आपको करने की ज़रूरत नहीं है। 📏\n\n"
+                    f"आमतौर पर स्टैंडर्ड नाप:\n"
+                    f"• अलमारी/वार्डरोब: 7 फीट ऊंचाई और 4 से 8 फीट चौड़ाई (लगभग 28 से 56 स्क्वायर फीट)\n"
+                    f"• बेड: क्वीन साइज़ (5 x 6.5 फीट) और किंग साइज़ (6 x 6.5 फीट)\n"
+                    f"• सोफा: 3-सीटर लगभग 6.5 फीट, 5-सीटर (3+1+1) लगभग 10-12 फीट\n\n"
+                    f"सबसे अच्छी बात यह है कि हमारी मास्टर कारीगर टीम अहमदाबाद में आपके घर आकर *100% फ्री लेज़र से नाप* ले लेगी और साथ में असली लकड़ी व लैमिनेट के सैम्पल्स भी दिखा देगी! 📐🪵\n\n"
+                    f"क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट तय कर लें? 😊"
+                )
+            return (
+                f"No worries at all {name_title}! You do not need to worry about technical measurements. 📏\n\n"
+                f"Here are common standard dimensions for reference:\n"
+                f"• Wardrobe: 7ft height by 4ft to 8ft width (roughly 28 to 56 sq.ft.)\n"
+                f"• Bed: Queen Size (5 x 6.5 ft) or King Size (6 x 6.5 ft)\n"
+                f"• Sofa: 3-Seater is approx 6.5ft, 5-Seater (3+1+1) is approx 10–12ft\n\n"
+                f"Best of all, our master artisan team provides a *100% complimentary laser measurement visit* anywhere in Ahmedabad, bringing physical wood swatches and finish samples to your home! 📐🪵\n\n"
+                f"Shall we book a quick 15-minute visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM*? 😊"
+            )
+
+        # 7d. Consultative Guidance: Customer has a small / low budget
+        is_small_budget = any(
+            k in text_lower for k in [
+                "small budget", "low budget", "tight budget", "low cost", "budget constraint", "less budget", "inexpensive",
+                "suggest something for low", "suggest something for small", "budget problem", "budget is low",
+                "ઓછું બજેટ", "ઓછા બજેટ", "ઓછુ બજેટ", "સસ્તો વિકલ્પ", "સસ્તું બતાવો", "બજેટ ઓછું છે", "બજેટ ટાઇટ", "નાનું બજેટ",
+                "कम बजट", "छोटा बजट", "सस्ता ऑप्शन", "सस्ता फर्नीचर", "बजट कम है", "बजट टाइट है", "कम पैसे", "बजट सीमित"
+            ]
+        ) and not has_new_budget_number
+        if is_small_budget:
+            if lang == "gu":
+                return (
+                    f"હું તમારા બજેટનો સંપૂર્ણ આદર કરું છું {name_title}! 🙏 ઓછા બજેટમાં પણ ટકાઉ ફર્નિચર બનાવવા માટે અમારા કારીગર સૂચનો:\n\n"
+                    f"1. *ઇકોનોમિક પેકેજ*: કોમર્શિયલ MR પ્લાય અથવા ગ્રીન HDHMR બોર્ડ સાથે 0.8mm એન્ટી-સ્ક્રેચ લેમિનેટ (આશરે ₹1,150/ચોરસ ફૂટ).\n"
+                    f"2. *સ્લાઇડિંગના બદલે હિન્જ્ડ દરવાજા*: મોંઘા સ્લાઇડિંગ ટ્રેક વગર ક્લાસિક સોફ્ટ-ક્લોઝ હિન્જીસ વાપરીને ₹10,000 થી ₹15,000 ની બચત થાય છે.\n"
+                    f"3. *પલંગમાં હાઇડ્રોલિકના બદલે ડ્રોઅર્સ*: બોટમ ડ્રોઅર્સ રાખીને ₹12,000 સુધીની બચત થઈ શકે છે.\n\n"
+                    f"તમે આશરે કેટલા બજેટમાં પ્લાન કરી રહ્યા છો જેથી અમે ચોક્કસ ડિઝાઇન સૂચવી શકીએ? 🪵"
+                )
+            elif lang == "hi":
+                return (
+                    f"हम आपके बजट का पूरा सम्मान करते हैं {name_title}! 🙏 कम बजट में भी मजबूत और टिकाऊ फर्नीचर बनाने के कारीगर तरीके:\n\n"
+                    f"1. *इकोनॉमिक पैकेज*: कमर्शियल MR प्लाई या ग्रीन HDHMR बोर्ड के साथ 0.8mm एंटी-स्क्रैच लैमिनेट (लगभग ₹1,150/स्क्वायर फीट)।\n"
+                    f"2. *स्लाइडिंग की जगह हिंग्ड दरवाजे*: महंगे स्लाइडिंग हार्डवेयर के बदले क्लासिक सॉफ्ट-क्लोज़ कब्जों से ₹10,000 से ₹15,000 की सीधी बचत होती है।\n"
+                    f"3. *बेड में हाइड्रोलिक के बदले स्टोरेज दराज*: बॉटम ड्रॉअर बनाकर ₹12,000 तक की बचत हो सकती है।\n\n"
+                    f"आप अंदाज़न कितने बजट में प्लान कर रहे हैं ताकि हम उसी अनुसार सही डिज़ाइन बताएं? 🪵"
+                )
+            return (
+                f"I completely respect your budget considerations, {name_title}! 🙏 Here is how master carpentry can give you maximum durability on a modest budget:\n\n"
+                f"1. *Economical Core*: Commercial MR Plywood or Green HDHMR board with 0.8mm anti-scratch laminate (approx. ₹1,150/sq.ft.).\n"
+                f"2. *Hinged Shutters vs Expensive Sliders*: Classic soft-close hinged doors save ₹10,000 to ₹15,000 on imported sliding hardware without compromising aesthetics.\n"
+                f"3. *Storage Drawers vs Hydraulic Lift*: Underbed sliding drawers save up to ₹12,000 compared to gas-lift pumps.\n\n"
+                f"What approximate budget range are you comfortable with, so we can tailor the design for you? 🪵"
+            )
+
+        # 7e. Consultative Guidance: Customer wants a premium kitchen but doesn't understand materials
+        is_premium_kitchen_query = "kitchen" in text_lower and any(
+            k in text_lower for k in [
+                "premium", "don't understand", "dont understand", "samajh nahi", "samjan nathi", "material", "explain", "materials"
+            ]
+        )
+        if is_premium_kitchen_query:
+            if lang == "gu":
+                return (
+                    "લક્ઝરી પ્રીમિયમ કિચન માટેનું સાચું મટિરિયલ કોમ્બિનેશન સરળ ભાષામાં સમજીએ: 🪵✨\n\n"
+                    "1. *કારકસ (અંદરની બોડી)*: 18mm IS 710 BWP મરીન પ્લાય (૭૨ કલાક ઉકળતા પાણીમાં ટેસ્ટ થયેલ — સિંક નીચે પણ ક્યારેય સડશે કે ફૂલશે નહીં).\n"
+                    "2. *શટર્સ (બહારના દરવાજા)*: સીમલેસ હાઈ-ગ્લોસ એક્રેલિક (કાચ જેવો ચમકતો લુક) અથવા 4-કોટ ઇટાલિયન PU પોલિશ (કોઈ એજ-બેન્ડિંગ સાંધા વગર).\n"
+                    "3. *હાર્ડવેર*: હેટીચ જર્મન ટેન્ડમ બોક્સ સોફ્ટ-ક્લોઝ ડ્રોઅર્સ (30–50 કિલો વજન ક્ષમતા) અને SS 304 રસ્ટ-પ્રૂફ બાસ્કેટ્સ.\n\n"
+                    "આ કોમ્બિનેશન 20-25 વર્ષ સુધી નવા જેવું જ ચમકતું રહે છે. શું આપણે તમારા કિચનની સાઇઝ (જેમ કે 10x8 ft કે L-શેપ) પર ચર્ચા કરીએ? 📐"
+                )
+            elif lang == "hi":
+                return (
+                    "लक्जरी प्रीमियम किचन के लिए सबसे सही मटेरियल कॉम्बिनेशन आसान भाषा में समझिए: 🪵✨\n\n"
+                    "1. *कारकस (अंदर का ढांचा)*: 18mm IS 710 BWP मरीन प्लाई (72 घंटे उबलते पानी में टेस्ट की हुई — सिंक के नीचे भी कभी फूलेगी या सड़ेगी नहीं)।\n"
+                    "2. *शटर्स (बाहर के पल्ले)*: सीमलेस हाई-ग्लोस ऐक्रेलिक (कांच जैसी चमक) या 4-कोट इटैलियन PU पॉलिश (बिना किसी जोड़ या किनारी लाइन के)।\n"
+                    "3. *हार्डवेयर*: हेटीच जर्मन टेंडेम बॉक्स सॉफ्ट-क्लोज़ दराज (30 से 50 किलो वजन उठाने की क्षमता) और SS 304 रस्ट-प्रूफ बास्केट।\n\n"
+                    "यह कॉम्बिनेशन 20-25 साल तक बिल्कुल नया रहता है। क्या हम आपकी किचन की साइज़ (जैसे 10x8 फीट या L-शेप) पर बात करें? 📐"
+                )
+            return (
+                "Here is how a truly premium modular kitchen is engineered in simple everyday terms: 🪵✨\n\n"
+                "1. *Carcass (Internal Frame)*: Calibrated 18mm IS 710 BWP Marine Plywood (tested to withstand 72 hours in boiling water — will never swell or rot under the sink).\n"
+                "2. *Shutters (External Facade)*: High-Gloss Seamless Acrylic (glass-like reflective depth) or 4-Coat Italian PU Finish with zero edge-banding seams.\n"
+                "3. *Hardware*: Hettich German Tandem soft-close drawer systems (rated for 30kg–50kg loads) and SS 304 anti-rust wire baskets.\n\n"
+                "This setup delivers a 20 to 25+ year lifespan with flawless glide. What are the approximate dimensions of your kitchen (e.g. 10x8 ft, L-shape, or parallel)? 📐"
+            )
+
+        # 7f. Consultative Guidance: Customer asks for packages / options / 3 levels
+        is_package_inquiry = any(
+            k in text_lower for k in [
+                "3 package", "three package", "3 tier", "three tier", "packages", "options", "three levels", "3 levels", "tiers",
+                "economical standard premium", "પેકેજ", "ઓપ્શન્સ", "વિકલ્પ", "વિકલ્પો", "पैकेज", "ऑप्शन", "विकल्प"
+            ]
+        )
+        if is_package_inquiry:
+            return format_three_tier_message(session.project_type or "Custom Wardrobe", 80.0, lang)
+
+
+        # 6. Customer provided Dimensions & Requirements -> Approximate Budget, Timeline in Days, then Slot Booking
+        multi_dim_options = parse_all_dimension_options(text_lower, session.dimensions)
+        if len(multi_dim_options) >= 2 and (session.appointment_status not in ("requested", "confirmed") or has_carpentry_inquiry):
+            is_virt = getattr(session, "consultation_mode", "in_person") == "virtual"
+            if session.appointment_status == "confirmed":
+                closing_en = f"*(Since your home visit is already confirmed for *{session.appointment_slot}*, our master artisan team will also inspect both dimension options with you! 📐🪵)*"
+                closing_hi = f"*(नोट: चूंकि आपकी विज़िट पहले से ही *{session.appointment_slot}* के लिए तय है, हमारी टीम दोनों नाप विकल्पों का मुआयना करेगी! 📐🪵)*"
+                closing_gu = f"*(નોંધ: તમારી મુલાકાત *{session.appointment_slot}* માટે પહેલેથી જ નક્કી છે, એટલે અમારી ટીમ બંને માપના વિકલ્પોનું નિરીક્ષણ કરશે! 📐🪵)*"
+            elif is_virt:
+                closing_en = "Since you prefer finalizing directly in chat, which size would you like to proceed with? You can also share 2–3 room photos whenever convenient so our artisan team can verify skirting and switchboard clearances! 📸🪵"
+                closing_hi = "चूंकि आप चैट पर ही फाइनल करना चाहते हैं, आप किस साइज़ के साथ आगे बढ़ना चाहेंगे? कमरे की 2-3 फोटो भी भेज सकते हैं ताकि हम क्लीयरेंस देख लें! 📸🪵"
+                closing_gu = "તમે ચેટમાં જ ફાઇનલ કરવા માંગતા હોવાથી, તમે કઈ સાઇઝ સાથે આગળ વધવા માંગો છો? અનુકૂળતા મુજબ તમે રૂમના 2-3 ફોટા પણ મોકલી શકો છો! 📸🪵"
+            else:
+                closing_en = "Shall we arrange a free 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so we can check wall levels and show you finish swatches? 📐🪵"
+                closing_hi = "दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट रख लें? 📐🪵"
+                closing_gu = "દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
+
+            closing = closing_gu if lang == "gu" else (closing_hi if lang == "hi" else closing_en)
+            return format_multi_dimension_comparison(
+                options=multi_dim_options,
+                project_type=session.project_type,
+                lang=lang,
+                name_title=name_title,
+                closing=closing,
+                session_preferred_materials=session.preferred_materials,
+                text_lower=text_lower,
+                session=session,
+            )
+
+        dim_in_curr_msg = bool(
+            re.search(r"(\d+(?:\.\d+)?\s*(?:ft|feet|inch|in|m|meter|ફૂટ|ફીટ|फुट|फीट)?\s*(?:x|X|×|\*|by|બાય|बाय)\s*\d+)", text_lower)
+            or re.search(r"\b(\d+)\s*[-]?\s*(?:seater|seat|sofa|chair|chairs|ખુરશી|કુર્સી|સોફા)\b", text_lower)
+            or bool(re.search(r"\b(\d+(?:\.\d+)?)\s*(?:sqft|sq\.ft|sq\s*ft|square\s*feet|ચોરસ\s*ફૂટ|સ્ક્વેર\s*ફીટ|स्क्वायर\s*फीट)\b", text_lower))
+            or any(w in text_lower for w in ["seater", "સીટર", "सीटर", "king size", "queen size", "l-shape", "l shape"])
+        )
+        is_asking_quote = any(q in text_lower for q in [
+            "price", "cost", "rate", "bhav", "quote", "quotation", "kitna", "ketla", "final price", "last price",
+            "ભાવ", "કિંમત", "ખર્ચ", "ભાવ કેટલો",
+            "भाव", "कीमत", "खर्च", "कितना होगा", "कितना आएगा"
+        ])
+        has_dimensions = dim_in_curr_msg or (bool(session.dimensions) and is_asking_quote)
 
         if session.project_type and has_dimensions and (session.appointment_status not in ("requested", "confirmed") or has_carpentry_inquiry):
             dim_info = parse_dimension_details(session.dimensions, text_lower)
             quote = calculate_turnkey_quote(session.project_type, dim_info, lang)
             p_name = session.project_type or "Custom Furniture"
             dim_str = session.dimensions or f"{int(quote.get('sqft', 80))} sq.ft."
+            is_virt = getattr(session, "consultation_mode", "in_person") == "virtual"
+
+            if session.appointment_status == "confirmed":
+                closing_en = f"*(Since your home visit is already confirmed for *{session.appointment_slot}*, our master artisan team will also inspect this space and bring physical finish samples with us! 📐🪵)*"
+                closing_hi = f"*(नोट: चूंकि आपकी विज़िट पहले से ही *{session.appointment_slot}* के लिए तय है, हमारी टीम इसके लिए भी जगह का सटीक नाप और मटेरियल सैंपल साथ ले आएगी! 📐🪵)*"
+                closing_gu = f"*(નોંધ: તમારી મુલાકાત *{session.appointment_slot}* માટે પહેલેથી જ નક્કી છે, એટલે અમારી ટીમ આના માટે પણ જગ્યાનું માપ અને મટિરિયલ સેમ્પલ્સ સાથે લાવશે! 📐🪵)*"
+            elif is_virt:
+                closing_en = "Since you prefer finalizing directly in chat, would you like to confirm this order right here? You can also share 2–3 room photos whenever convenient so our artisan team can verify skirting and switchboard clearances! 📸🪵"
+                closing_hi = "चूंकि आप चैट पर ही फाइनल करना चाहते हैं, क्या हम इस कोटेशन पर आगे बढ़ें? जब भी सुविधा हो, कमरे की 2-3 फोटो भी भेज सकते हैं ताकि हम स्कर्टिंग व स्विचबोर्ड क्लीयरेंस देख लें! 📸🪵"
+                closing_gu = "તમે ચેટમાં જ ફાઇનલ કરવા માંગતા હોવાથી, શું આપણે આ ક્વોટેશન સાથે આગળ વધીએ? અનુકૂળતા મુજબ તમે રૂમના 2-3 ફોટા પણ મોકલી શકો છો જેથી સ્કીર્ટિંગ અને સ્વિચબોર્ડ ચેક થઈ જાય! 📸🪵"
+            else:
+                closing_en = "Shall we arrange a free 15-minute measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so we can check wall levels and show you finish swatches? 📐🪵"
+                closing_hi = "दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट रख लें? 📐🪵"
+                closing_gu = "દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
+
+            l = int(dim_info.get("length") or 0)
+            w = int(dim_info.get("width") or 0)
+            unit_name = dim_info.get("unit") or "ft"
+            is_unit_explicit = dim_info.get("unit_specified", False) or getattr(session, "unit_confirmed", False)
+            sqft_num = int(quote.get("sqft", (l * w if l and w else 80)))
+
+            if l and w:
+                meas_header_en = (
+                    f"📐 *Interpreted Dimensions & Calculated Area Confirmation*:\n"
+                    f"• Height: {l} {unit_name}\n"
+                    f"• Width: {w} {unit_name}\n"
+                    f"• Unit: Feet ({unit_name}) " + ("*(Confirmed)*" if is_unit_explicit else "*(Please confirm if in feet, inches, or mm)*") + "\n"
+                    f"• Calculated Area: {l} {unit_name} (Height) × {w} {unit_name} (Width) = *{sqft_num} sq.ft.* (Standard 2 ft internal depth)\n\n"
+                )
+                meas_header_hi = (
+                    f"📐 *नाप और क्षेत्रफल स्पष्टीकरण (Measurement Breakdown)*:\n"
+                    f"• ऊंचाई (Height): {l} {unit_name}\n"
+                    f"• चौड़ाई (Width): {w} {unit_name}\n"
+                    f"• यूनिट (Unit): फीट ({unit_name}) " + ("*(पुष्ट)*" if is_unit_explicit else "*(कृपया पुष्टि करें: फीट, इंच या mm)*") + "\n"
+                    f"• निकाला गया क्षेत्रफल (Calculated Area): {l} × {w} = *{sqft_num} sq.ft.* (मानक 2 फीट गहराई)\n\n"
+                )
+                meas_header_gu = (
+                    f"📐 *માપ અને ક્ષેત્રફળ પુષ્ટિકરણ (Measurement Breakdown)*:\n"
+                    f"• ઊંચાઈ (Height): {l} {unit_name}\n"
+                    f"• પહોળાઈ (Width): {w} {unit_name}\n"
+                    f"• યુનિટ (Unit): ફૂટ ({unit_name}) " + ("*(કન્ફર્મ)*" if is_unit_explicit else "*(કૃપા કરીને પુષ્ટિ કરો: ફૂટ, ઇંચ કે mm)*") + "\n"
+                    f"• ગણતરી કરેલ ક્ષેત્રફળ (Calculated Area): {l} × {w} = *{sqft_num} ચોરસ ફૂટ* (પ્રમાણભૂત 2 ફૂટ ઊંડાઈ)\n\n"
+                )
+            else:
+                meas_header_en = f"Got your measurements, {name_title}! {dim_str} comes to around {sqft_num} sq.ft.\n\n"
+                meas_header_hi = f"नाप समझ आ गया {name_title}! {dim_str} यानी लगभग {sqft_num} स्क्वायर फीट।\n\n"
+                meas_header_gu = f"માપ મળી ગયું {name_title}! {dim_str} એટલે આશરે {sqft_num} ચોરસ ફૂટ.\n\n"
 
             if quote.get("type") == "cabinet_wardrobe":
                 is_teak = any("teak" in m.lower() or "sagwan" in m.lower() for m in session.preferred_materials) or any(k in text_lower for k in ["teak", "sagwan", "sag", "સાગ", "સાંગવાન", "सागवान"])
                 is_sheesham = any("sheesham" in m.lower() or "rosewood" in m.lower() for m in session.preferred_materials) or any(k in text_lower for k in ["sheesham", "shisham", "rosewood", "સીસમ", "શીશમ", "शीशम"])
-                is_virt = getattr(session, "consultation_mode", "in_person") == "virtual"
-
-                if session.appointment_status == "confirmed":
-                    closing_en = f"*(Since your home visit is already confirmed for *{session.appointment_slot}*, our master artisan team will also inspect this space and bring physical finish samples with us! 📐🪵)*"
-                    closing_hi = f"*(नोट: चूंकि आपकी विज़िट पहले से ही *{session.appointment_slot}* के लिए तय है, हमारी टीम इसके लिए भी जगह का सटीक नाप और मटेरियल सैंपल साथ ले आएगी! 📐🪵)*"
-                    closing_gu = f"*(નોંધ: તમારી મુલાકાત *{session.appointment_slot}* માટે પહેલેથી જ નક્કી છે, એટલે અમારી ટીમ આના માટે પણ જગ્યાનું માપ અને મટિરિયલ સેમ્પલ્સ સાથે લાવશે! 📐🪵)*"
-                elif is_virt:
-                    closing_en = "Since you prefer finalizing directly in chat, would you like to confirm this order right here? You can also share 2–3 room photos whenever convenient so our artisan team can verify skirting and switchboard clearances! 📸🪵"
-                    closing_hi = "चूंकि आप चैट पर ही फाइनल करना चाहते हैं, क्या हम इस कोटेशन पर आगे बढ़ें? जब भी सुविधा हो, कमरे की 2-3 फोटो भी भेज सकते हैं ताकि हम स्कर्टिंग व स्विचबोर्ड क्लीयरेंस देख लें! 📸🪵"
-                    closing_gu = "તમે ચેટમાં જ ફાઇનલ કરવા માંગતા હોવાથી, શું આપણે આ ક્વોટેશન સાથે આગળ વધીએ? અનુકૂળતા મુજબ તમે રૂમના 2-3 ફોટા પણ મોકલી શકો છો જેથી સ્કીર્ટિંગ અને સ્વિચબોર્ડ ચેક થઈ જાય! 📸🪵"
-                else:
-                    closing_en = "Shall we arrange a quick measurement visit this *Saturday at 11:30 AM* or *Sunday at 4:00 PM* so we can check wall levels and show you finish swatches? 📐🪵"
-                    closing_hi = "दीवार का सही नाप लेने के लिए क्या हम इस *शनिवार सुबह 11:30 बजे* या *रविवार शाम 4:00 बजे* 15 मिनट की फ्री नाप विज़िट रख लें? 📐🪵"
-                    closing_gu = "દીવાલનું લેવલ અને સાચું માપ લેવા માટે શું અમે આ *શનિવારે સવારે 11:30 વાગ્યે* કે *રવિવારે સાંજે 4:00 વાગ્યે* ફ્રી માપણી માટે આવીએ? 📐🪵"
 
                 if is_teak:
                     tot_t = quote.get("total_teak", int(round(quote['sqft'] * 2400)))
                     rate_t = quote.get("rate_teak", 2400)
                     if lang == "gu":
                         return (
-                            f"માપ અને મટિરિયલની પસંદગી મળી ગઈ, {name_title}! {dim_str} એટલે આશરે {int(quote['sqft'])} ચોરસ ફૂટ *સોલિડ સાગવાન (Teak Wood)* માં. 🪵\n\n"
-                            f"• *સોલિડ સાગવાન (મજબૂત ચૂલ-સાંધા જોઈન્ટ્સ અને 4-કોટ PU પોલિશ)*: *₹{tot_t:,} નેટ* (આશરે ₹{rate_t}/ચોરસ ફૂટ)\n"
+                            f"માપ અને મટિરિયલની પસંદગી મળી ગઈ, {name_title}!\n\n"
+                            f"{meas_header_gu}"
+                            f"• *સોલિડ સાગવાન (મજબૂત ચૂલ-સાંધા જોઈન્ટ્સ અને 4-કોટ PU પોલિશ)*: {sqft_num} ચોરસ ફૂટ × ₹{rate_t} = *₹{tot_t:,} નેટ* (આશરે ₹{rate_t}/ચોરસ ફૂટ)\n"
                             f"• *(અથવા 18mm IS 710 મરીન પ્લાય અને 1mm લેમિનેટમાં: ₹{quote['total_lam']:,} નેટ / આશરે ₹{quote['rate_lam']}/ચોરસ ફૂટ)*\n\n"
                             f"આમાં 100% સીઝન્ડ સાગ, હેટીચ જર્મન ફિટિંગ્સ, કારીગરી, ટ્રાન્સપોર્ટ અને સાઇટ ફિટિંગ બધું જ આવી ગયું, કોઈ વધારાનો ખર્ચ નથી. વર્કશોપમાં {quote['timeline']} લાગે છે.\n\n"
                             f"{closing_gu}"
                         )
                     elif lang == "hi":
                         return (
-                            f"नाप और मटेरियल की पसंद मिल गई, {name_title}! {dim_str} यानी लगभग {int(quote['sqft'])} स्क्वायर फीट *सॉलिड सागवान (Teak Wood)* में। 🪵\n\n"
-                            f"• *सॉलिड सागवान (मजबूत चूल जोड़ और 4-कोट PU पॉलिश सहित)*: *₹{tot_t:,} नेट* (लगभग ₹{rate_t}/स्क्वायर फीट)\n"
+                            f"नाप और मटेरियल की पसंद मिल गई, {name_title}!\n\n"
+                            f"{meas_header_hi}"
+                            f"• *सॉलिड सागवान (मजबूत चूल जोड़ और 4-कोट PU पॉलिश सहित)*: {sqft_num} sq.ft × ₹{rate_t} = *₹{tot_t:,} नेट* (लगभग ₹{rate_t}/स्क्वायर फीट)\n"
                             f"• *(अथवा 18mm IS 710 मरीन प्लाई व 1mm लैमिनेट में: ₹{quote['total_lam']:,} नेट / लगभग ₹{quote['rate_lam']}/स्क्वायर फीट)*\n\n"
                             f"इसमें पूरा सीजन्ड सागवान, जर्मन सॉफ्ट-क्लोज़ फिटिंग्स, कुशल कारीगरी, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है, अलग से कोई खर्च नहीं लगेगा। वर्कशॉप में {quote['timeline']} लगते हैं।\n\n"
                             f"{closing_hi}"
                         )
                     return (
-                        f"Got your measurements and material preference, {name_title}! {dim_str} comes to around {int(quote['sqft'])} sq.ft in *Solid Teak (CP/Burma Sagwan)*. 🪵\n\n"
-                        f"• *Solid Teak Wood (with 4-coat PU polish & mortise joinery)*: *₹{tot_t:,} net* (around ₹{rate_t}/sq.ft)\n"
+                        f"Got your measurements and material preference, {name_title}!\n\n"
+                        f"{meas_header_en}"
+                        f"• *Solid Teak Wood (with 4-coat PU polish & mortise joinery)*: {sqft_num} sq.ft × ₹{rate_t} = *₹{tot_t:,} net* (around ₹{rate_t}/sq.ft)\n"
                         f"• *(Or in 18mm IS 710 Marine Ply with 1mm Laminate: ₹{quote['total_lam']:,} net / around ₹{quote['rate_lam']}/sq.ft)*\n\n"
                         f"This is turn-key all-inclusive of seasoned hardwood timber, German soft-close fittings, skilled craftsmanship, transport, and complete fitting with zero hidden charges. Workshop completion takes about {quote['timeline']}.\n\n"
                         f"{closing_en}"
@@ -2462,32 +3912,116 @@ class CarpenterAgent:
 
                 if lang == "gu":
                     return (
-                        f"માપ મળી ગયું {name_title}! {dim_str} એટલે આશરે {int(quote['sqft'])} ચોરસ ફૂટ.\n\n"
+                        f"માપ મળી ગયું {name_title}!\n\n"
+                        f"{meas_header_gu}"
                         f"18mm IS 710 વોટરપ્રૂફ મરીન પ્લાય અને હેટીચ જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ સાથે:\n"
-                        f"- 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં કુલ ખર્ચ આશરે *₹{quote['total_lam']:,}* થશે (આશરે ₹{quote['rate_lam']}/ચોરસ ફૂટ).\n"
-                        f"- પ્રીમિયમ 4-કોટ PU પોલિશમાં આશરે *₹{quote['total_pu']:,}* થશે (આશરે ₹{quote['rate_pu']}/ચોરસ ફૂટ).\n\n"
+                        f"- 1mm એન્ટી-સ્ક્રેચ લેમિનેટમાં કુલ ખર્ચ: {sqft_num} ચોરસ ફૂટ × ₹{quote['rate_lam']} = આશરે *₹{quote['total_lam']:,}* નેટ (આશરે ₹{quote['rate_lam']}/ચોરસ ફૂટ).\n"
+                        f"- પ્રીમિયમ 4-કોટ PU પોલિશમાં: {sqft_num} ચોરસ ફૂટ × ₹{quote['rate_pu']} = આશરે *₹{quote['total_pu']:,}* નેટ (આશરે ₹{quote['rate_pu']}/ચોરસ ફૂટ).\n\n"
                         f"આમાં મટિરિયલ, મજૂરી, ટ્રાન્સપોર્ટ અને સાઇટ ફિટિંગ બધું જ આવી ગયું, કોઈ વધારાનો ખર્ચ નથી. વર્કશોપમાં {quote['timeline']} લાગે છે.\n\n"
                         f"{closing_gu}"
                     )
                 elif lang == "hi":
                     return (
-                        f"नाप समझ आ गया {name_title}! {dim_str} यानी लगभग {int(quote['sqft'])} स्क्वायर फीट।\n\n"
+                        f"नाप समझ आ गया {name_title}!\n\n"
+                        f"{meas_header_hi}"
                         f"18mm IS 710 वाटरप्रूफ मरीन प्लाई और हेटिच जर्मन सॉफ्ट-क्लोज़ फिटिंग्स के साथ:\n"
-                        f"- 1mm एंटी-स्क्रैच लैमिनेट में कुल खर्च लगभग *₹{quote['total_lam']:,}* आएगा (लगभग ₹{quote['rate_lam']}/स्क्वायर फीट)।\n"
-                        f"- प्रीमियम 4-कोट PU पॉलिश में लगभग *₹{quote['total_pu']:,}* बैठेगा (लगभग ₹{quote['rate_pu']}/स्क्वायर फीट)।\n\n"
+                        f"- 1mm एंटी-स्क्रैच लैमिनेट में कुल खर्च: {sqft_num} sq.ft × ₹{quote['rate_lam']} = लगभग *₹{quote['total_lam']:,}* नेट (लगभग ₹{quote['rate_lam']}/स्क्वायर फीट)।\n"
+                        f"- प्रीमियम 4-कोट PU पॉलिश में: {sqft_num} sq.ft × ₹{quote['rate_pu']} = लगभग *₹{quote['total_pu']:,}* नेट (लगभग ₹{quote['rate_pu']}/स्क्वायर फीट)।\n\n"
                         f"इसमें पूरा मटेरियल, फिटिंग्स, कुशल लेबर, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है, अलग से कोई खर्च नहीं लगेगा। वर्कशॉप में {quote['timeline']} लगते हैं।\n\n"
                         f"{closing_hi}"
                     )
                 return (
-                    f"Got your measurements, {name_title}! {dim_str} comes to around {int(quote['sqft'])} sq.ft.\n\n"
+                    f"Got your measurements, {name_title}!\n\n"
+                    f"{meas_header_en}"
                     f"In 18mm IS 710 waterproof marine ply with Hettich German soft-close fittings:\n"
-                    f"- In 1mm anti-scratch laminate, total cost comes to around *₹{quote['total_lam']:,}* net (around ₹{quote['rate_lam']}/sq.ft).\n"
-                    f"- In premium 4-coat PU polish, it comes to around *₹{quote['total_pu']:,}* net (around ₹{quote['rate_pu']}/sq.ft).\n\n"
+                    f"- In 1mm anti-scratch laminate, total cost: {sqft_num} sq.ft × ₹{quote['rate_lam']} = around *₹{quote['total_lam']:,}* net (around ₹{quote['rate_lam']}/sq.ft).\n"
+                    f"- In premium 4-coat PU polish: {sqft_num} sq.ft × ₹{quote['rate_pu']} = around *₹{quote['total_pu']:,}* net (around ₹{quote['rate_pu']}/sq.ft).\n\n"
                     f"This is turn-key all-inclusive of raw materials, German hardware, workshop carpentry, transport, and complete site fitting with zero hidden charges. Workshop completion takes about {quote['timeline']}.\n\n"
+                    f"{closing_en}"
+                )
+            elif quote.get("type") == "kitchen":
+                sqft_val = int(quote["sqft"])
+                tot = quote["total"]
+                rate = quote.get("rate", 1850)
+                b = quote.get("breakdown", {})
+                mat_val = b.get("materials", int(tot * 0.46))
+                fit_val = b.get("fittings", int(tot * 0.23))
+                fin_val = b.get("finish", int(tot * 0.15))
+                lab_val = b.get("labour", int(tot * 0.13))
+                trans_val = b.get("transport", tot - (mat_val + fit_val + fin_val + lab_val))
+
+                if lang == "gu":
+                    return (
+                        f"માપ અને સ્પેસિફિકેશન મળી ગયા, {name_title}! {dim_str} એટલે આશરે *{sqft_val} ચોરસ ફૂટ* મોડ્યુલર કિચન. 🍳✨\n\n"
+                        f"{meas_header_gu}"
+                        f"18mm IS 710 BWP બોઈલિંગ વોટરપ્રૂફ મરીન પ્લાય અને હેટીચ (Hettich) જર્મન સોફ્ટ-ક્લોઝ ટેન્ડમ બોક્સ સાથે:\n"
+                        f"• *ટર્ન-કી અંદાજિત કિંમત*: {sqft_val} ચોરસ ફૂટ × ₹{rate} = *₹{tot:,} નેટ* (આશરે ₹{rate}/ચોરસ ફૂટ)\n\n"
+                        f"📦 *આમાં શું સામેલ છે*:\n"
+                        f"- વોટરપ્રૂફ મરીન પ્લાય બોડી & શટર્સ (₹{mat_val:,})\n"
+                        f"- જર્મન સોફ્ટ-ક્લોઝ ટેન્ડમ બોક્સ & SS 304 બાસ્કેટ્સ (₹{fit_val:,})\n"
+                        f"- 1mm એન્ટી-સ્ક્રેચ સીમલેસ એક્રેલિક / લેમિનેટ ફિનિશ (₹{fin_val:,})\n"
+                        f"- વર્કશોપ મશીન ક્રાફ્ટિંગ અને લેબર (₹{lab_val:,})\n"
+                        f"- ઘર સુધી સુરક્ષિત ટ્રાન્સપોર્ટ અને સાઇટ એસેમ્બલી (₹{trans_val:,})\n\n"
+                        f"વર્કશોપમાં {quote['timeline']} લાગે છે. સાઇટ પર કોઈ છુપો ખર્ચ નથી.\n\n"
+                        f"{closing_gu}"
+                    )
+                elif lang == "hi":
+                    return (
+                        f"नाप और स्पेसिफिकेशन्स मिल गए, {name_title}! {dim_str} यानी लगभग *{sqft_val} स्क्वायर फीट* मॉड्युलर किचन। 🍳✨\n\n"
+                        f"{meas_header_hi}"
+                        f"18mm IS 710 BWP बॉइलिंग वाटरप्रूफ मरीन प्लाई और हेटीच जर्मन सॉफ्ट-क्लोज़ टेंडेम बॉक्स के साथ:\n"
+                        f"• *टर्न-की अनुमानित लागत*: {sqft_val} स्क्वायर फीट × ₹{rate} = *₹{tot:,} नेट* (लगभग ₹{rate}/स्क्वायर फीट)\n\n"
+                        f"📦 *इसमें क्या-क्या शामिल है*:\n"
+                        f"- वाटरप्रूफ मरीन प्लाई कारकस व पल्ले (₹{mat_val:,})\n"
+                        f"- जर्मन सॉफ्ट-क्लोज़ टेंडेम बॉक्स व SS 304 बास्केट (₹{fit_val:,})\n"
+                        f"- 1mm एंटी-स्क्रैच सीमलेस ऐक्रेलिक / लैमिनेट फिनिश (₹{fin_val:,})\n"
+                        f"- वर्कशॉप प्रिसिजन लेबर व कारीगरी (₹{lab_val:,})\n"
+                        f"- डोरस्टेप सुरक्षित ट्रांसपोर्ट व ऑन-साइट फिटिंग (₹{trans_val:,})\n\n"
+                        f"वर्कशॉप में {quote['timeline']} लगते हैं। साइट पर कोई अतिरिक्त छुपा चार्ज नहीं लगेगा।\n\n"
+                        f"{closing_hi}"
+                    )
+                return (
+                    f"Got your specifications, {name_title}! {dim_str} comes to around *{sqft_val} sq.ft* for Modular Kitchen. 🍳✨\n\n"
+                    f"{meas_header_en}"
+                    f"In 18mm IS 710 BWP Boiling Waterproof Marine Ply with Hettich German soft-close tandem boxes:\n"
+                    f"• *Turn-key Estimate (Budget Guide)*: {sqft_val} sq.ft × ₹{rate} = *₹{tot:,} net* (around ₹{rate}/sq.ft)\n\n"
+                    f"📦 *Turn-key All-Inclusive Scope*:\n"
+                    f"- 18mm Boiling Water Proof Marine Ply Carcass & Shutters (₹{mat_val:,})\n"
+                    f"- Hettich German Soft-Close Tandem Boxes & SS 304 Wire Baskets (₹{fit_val:,})\n"
+                    f"- 1mm Anti-Scratch Acrylic / High-Pressure Laminate Finish (₹{fin_val:,})\n"
+                    f"- Precision Workshop Fabrication & Joinery Labour (₹{lab_val:,})\n"
+                    f"- Safe Doorstep Transport & Complete On-site Assembly (₹{trans_val:,})\n\n"
+                    f"• *Timeline*: Workshop completion takes about {quote['timeline']} with zero hidden charges.\n\n"
                     f"{closing_en}"
                 )
             else:
                 price_est, timeline_est = get_price_and_timeline_estimate(session.project_type, session.dimensions, lang)
+                p_lower = (session.project_type or "").lower()
+                if any(k in p_lower for k in ["sofa", "couch", "સોફા", "सोफा"]):
+                    spec_en = "We use seasoned solid timber (Teak/Sheesham) and 40D high-density cushions with washable covers."
+                    spec_hi = "हम सीजन्ड सागवान/शीशम लकड़ी और 40D हाई-डेंसिटी कुशन इस्तेमाल करते हैं।"
+                    spec_gu = "અમે સીઝન્ડ સાગ/શીશમ લાકડું અને 40D હાઈ-ડેન્સિટી કુશન્સ વાપરીએ છીએ."
+                elif any(k in p_lower for k in ["bed", "palang", "પલંગ", "पलंग"]):
+                    spec_en = "We use 18mm IS 710 boiling water proof ply, heavy-duty hydraulic gas lifts, and 4-coat PU finish."
+                    spec_hi = "हम 18mm IS 710 वाटरप्रूफ मरीन प्लाई, हैवी-ड्यूटी हाइड्रोलिक पंप और 4-कोट PU पॉलिश इस्तेमाल करते हैं।"
+                    spec_gu = "અમે 18mm IS 710 વોટરપ્રૂફ મરીન પ્લાય, હેવી હાઇડ્રોલિક પંપ અને 4-કોટ PU પોલિશ વાપરીએ છીએ."
+                elif any(k in p_lower for k in ["dining", "table", "ટેબલ", "मेज"]):
+                    spec_en = "We use seasoned CP Teak or Sheesham with mortise-and-tenon joinery and heat-resistant PU finish."
+                    spec_hi = "हम सीजन्ड सीपी सागवान या शीशम में पारंपरिक चूल जोड़ और हीट-रेसिस्टेंट PU पॉलिश इस्तेमाल करते हैं।"
+                    spec_gu = "અમે સીઝન્ડ સીપી સાગ કે શીશમમાં મજબૂત સાંધા અને હીટ-રેસિસ્ટન્ટ PU પોલિશ વાપરીએ છીએ."
+                elif any(k in p_lower for k in ["chair", "chairs", "ખુરશી", "કુર્સી", "कुर्सी"]):
+                    spec_en = "We use seasoned solid Teak/Sheesham with mortise joinery and 40D high-resilience foam."
+                    spec_hi = "हम सीजन्ड सॉलिड सागवान/शीशम में मजबूत जोड़ और 40D कुशन इस्तेमाल करते हैं।"
+                    spec_gu = "અમે સીઝન્ડ સોલિડ સાગ/શીશમમાં મજબૂત જોઈન્ટ્સ અને 40D કુશન વાપરીએ છીએ."
+                elif any(k in p_lower for k in ["door", "darwaza", "દરવાજો", "દરવાજા", "दरवाजा"]):
+                    spec_en = "We use 100% seasoned CP/Burma Teak with matching chaukhat frame and brass/SS hardware."
+                    spec_hi = "हम 100% सीजन्ड सीपी/बर्मा सागवान, मैचिंग चौखट और ब्रास/SS हार्डवेयर इस्तेमाल करते हैं।"
+                    spec_gu = "અમે 100% સીઝન્ડ સીપી/બર્મા સાગ, મેચિંગ ચોખટ અને બ્રાસ/SS હાર્ડવેર વાપરીએ છીએ."
+                else:
+                    spec_en = "We use seasoned timber and certified IS grade plywood with precision machine crafting."
+                    spec_hi = "हम सीजन्ड लकड़ी और सर्टिफाइड IS ग्रेड प्लाईवुड के साथ प्रिसिजन मशीन क्राफ्टिंग करते हैं।"
+                    spec_gu = "અમે સીઝન્ડ લાકડું અને પ્રમાણિત IS ગ્રેડ પ્લાયવુડ સાથે પ્રિસિઝન મશીન ક્રાફ્ટિંગ કરીએ છીએ."
+
                 if session.appointment_status == "confirmed":
                     ask_visit_en = f"*(Since your home visit is already confirmed for *{session.appointment_slot}*, our master artisan team will also inspect this space and bring physical material samples with us! 📐🪵)*"
                     ask_visit_hi = f"*(नोट: चूंकि आपकी विज़िट पहले से ही *{session.appointment_slot}* के लिए तय है, हमारी टीम इसके लिए भी जगह का सटीक नाप ले लेगी और सैंपल साथ ले आएगी! 📐🪵)*"
@@ -2500,18 +4034,18 @@ class CarpenterAgent:
                 if lang == "gu":
                     return (
                         f"તમારી *{p_name}* ({dim_str}) ની વિગત મળી ગઈ, {name_title}! 🪵\n\n"
-                        f"અમારો અંદાજિત બજેટ ભાવ {price_est} છે, અને વર્કશોપમાં {timeline_est} માં તૈયાર થઈ જાય છે. અમે સીઝન્ડ સાગ/શીશમ લાકડું અને હાઈ-ડેન્સિટી કુશન્સ વાપરીએ છીએ.\n\n"
+                        f"અમારો અંદાજિત બજેટ ભાવ {price_est} છે, અને વર્કશોપમાં {timeline_est} માં તૈયાર થઈ જાય છે. {spec_gu}\n\n"
                         f"{ask_visit_gu}"
                     )
                 elif lang == "hi":
                     return (
                         f"आपकी *{p_name}* ({dim_str}) की जानकारी मिल गई, {name_title}! 🪵\n\n"
-                        f"हमारा अंदाज़न बजट {price_est} आता है, और वर्कशॉप में {timeline_est} में तैयार हो जाता है। हम सीजन्ड सागवान/शीशम लकड़ी और हाई-डेंसिटी कुशन इस्तेमाल करते हैं।\n\n"
+                        f"हमारा अंदाज़न बजट {price_est} आता है, और वर्कशॉप में {timeline_est} में तैयार हो जाता है। {spec_hi}\n\n"
                         f"{ask_visit_hi}"
                     )
                 return (
                     f"Got your specifications for *{p_name}* ({dim_str}), {name_title}! 🪵\n\n"
-                    f"Our approximate Budget Guide comes to {price_est}, with a completion Timeline of {timeline_est}. We use seasoned solid timber and 40D high-density cushions with washable covers.\n\n"
+                    f"Our approximate Budget Guide comes to {price_est}, with a completion Timeline of {timeline_est}. {spec_en}\n\n"
                     f"{ask_visit_en}"
                 )
 
@@ -2547,8 +4081,45 @@ class CarpenterAgent:
                 f"Which one would you like to build? 🪵✨"
             )
 
-        # Multi-Item Inquiry (Customer asked for 2 or more pieces)
+        # Multi-Item / Full Home Room-by-Room Consultation Response
         if session.project_type and " & " in session.project_type:
+            has_stage = any(n.startswith("project_stage:") for n in session.notes)
+            is_new = any("new_home" in n for n in session.notes)
+            stage_str_en = "new home" if is_new else ("renovation project" if has_stage else "home project")
+            stage_str_hi = "नए घर" if is_new else ("रेनोवेशन प्रोजेक्ट" if has_stage else "घर के प्रोजेक्ट")
+            stage_str_gu = "નવા ઘર" if is_new else ("રિનોવેશન પ્રોજેક્ટ" if has_stage else "ઘરના પ્રોજેક્ટ")
+            loc_str_en = f" in {session.locality}" if session.locality else ""
+            loc_str_hi = f" ({session.locality})" if session.locality else ""
+            loc_str_gu = f" ({session.locality})" if session.locality else ""
+            b_mention_en = f" Matching your target of around ₹{session.customer_budget:,}," if session.customer_budget else ""
+            b_mention_hi = f" आपके लगभग ₹{session.customer_budget:,} के बजट अनुसार," if session.customer_budget else ""
+            b_mention_gu = f" તમારા આશરે ₹{session.customer_budget:,} ના બજેટ મુજબ," if session.customer_budget else ""
+
+            items_list = [itm.strip() for itm in session.project_type.split(" & ") if itm.strip() != "Full Home Woodwork"]
+            if not items_list:
+                items_list = ["Modular Kitchen", "Custom Wardrobe"]
+
+            if lang == "gu":
+                lines = [f"ખૂબ સરસ {name_title}! તમારા {stage_str_gu}{loc_str_gu} માટે {b_mention_gu} અમે વર્કશોપ-ડાયરેક્ટ કારીગરી સાથે રૂમ મુજબ અંદાજ આપીએ છીએ:\n"]
+                for idx, itm in enumerate(items_list, 1):
+                    pr, tm = get_price_and_timeline_estimate(itm, None, "gu")
+                    lines.append(f"{idx}. *{itm}*:\n   • *અંદાજિત બજેટ*: {pr}\n   • *સમય*: *{tm}*")
+                lines.append(f"\nઆમાં 18mm IS 710 મરીન પ્લાય, હેટીચ જર્મન સોફ્ટ-ક્લોઝ ફિટિંગ્સ, ટ્રાન્સપોર્ટ અને સાઇટ ફિટિંગ બધું આવી ગયું.\n\nશું અમે તમારી સાઇટ પર આવીને દીવાલનું સાચું લેવલ માપી લઈએ અને લાકડા/લેમિનેટના સેમ્પલ્સ બતાવીએ? આ ફ્રી મુલાકાત માટે શું અમે શનિવારે સવારે 11:30 વાગ્યે કે રવિવારે સાંજે 4:00 વાગ્યે આવીએ? 📐🪵")
+                return "\n".join(lines)
+            elif lang == "hi":
+                lines = [f"बहुत बढ़िया {name_title}! आपके {stage_str_hi}{loc_str_hi} के लिए {b_mention_hi} हम सीधे वर्कशॉप से कमरों के अनुसार अंदाज़न बजट बता रहे हैं:\n"]
+                for idx, itm in enumerate(items_list, 1):
+                    pr, tm = get_price_and_timeline_estimate(itm, None, "hi")
+                    lines.append(f"{idx}. *{itm}*:\n   • *अनुमानित बजट*: {pr}\n   • *समय*: *{tm}*")
+                lines.append(f"\nइसमें 18mm IS 710 वाटरप्रूफ मरीन प्लाई, हेटिच जर्मन सॉफ्ट-क्लोज़ फिटिंग्स, डिलीवरी और ऑन-साइट फिटिंग सब शामिल है।\n\nक्या हम आपकी साइट पर आकर दीवार का सही नाप ले लें और लकड़ी व लैमिनेट के असली सैंपल्स दिखा दें? इस 15 मिनट की फ्री विज़िट के लिए क्या हम शनिवार सुबह 11:30 बजे या रविवार शाम 4:00 बजे आ जाएं? 📐🪵")
+                return "\n".join(lines)
+            else:
+                lines = [f"Wonderful {name_title}! For your {stage_str_en}{loc_str_en},{b_mention_en} here is our room-by-room workshop estimate:\n"]
+                for idx, itm in enumerate(items_list, 1):
+                    pr, tm = get_price_and_timeline_estimate(itm, None, "en")
+                    lines.append(f"{idx}. *{itm}*:\n   • *Approximate Budget Guide*: {pr}\n   • *Timeline*: *{tm}*")
+                lines.append(f"\nThis is turn-key all-inclusive of 18mm IS 710 BWP marine ply, Hettich German soft-close hardware, skilled joinery, transport, and complete assembly with zero hidden charges.\n\nOnce you review these estimates, shall we arrange a quick free laser measurement visit at your site so we can check wall clearances and show you physical wood/finish swatches? 📐🪵")
+                return "\n".join(lines)
             items_list = session.project_type.split(" & ")
             if lang == "gu":
                 lines = [f"નમસ્તે {name_title}! 🙏 અમે તમારી જરૂરિયાત મુજબ આ બંને વસ્તુઓ ઉત્તમ કારીગરીથી બનાવી આપીશું:\n"]
@@ -2610,6 +4181,38 @@ class CarpenterAgent:
             p_name = session.project_type
             p_lower = p_name.lower()
             price_est, timeline_est = get_price_and_timeline_estimate(p_name, None, lang)
+
+            # Full Home Woodwork Natural Consultation
+            if any(k in p_lower for k in ["full home", "whole home", "flat", "interior", "આખા ઘર", "ઘરનું બધું", "पूरे घर", "पूरा घर"]):
+                if lang == "gu":
+                    name_suffix = f", {name_title}" if first_name else ""
+                    return (
+                        f"તમારા ઘરના પ્રોજેક્ટ માટે ખૂબ ખૂબ અભિનંદન{name_suffix}! 🏡✨ હેરિટેજ વુડવર્ક્સમાં અમે સીઝન્ડ સાગ/શીશમ લાકડું, IS 710 વોટરપ્રૂફ મરીન પ્લાય અને હેટીચ જર્મન ફિટિંગ્સ સાથે આખા ઘરનું ફર્નિચર ડાયરેક્ટ અમારા વર્કશોપમાં જ બનાવીએ છીએ.\n\n"
+                        f"તમારા ઘર માટે શ્રેષ્ઠ પ્લાનિંગ કરવા માટે:\n"
+                        f"૧. શું આ તમારું નવું ઘર/નવો ફ્લેટ છે, કે પછી જૂના ઘરનું રિનોવેશન છે? 🏠\n"
+                        f"૨. કયા કયા રૂમનું ફર્નિચર પ્લાન કરી રહ્યા છો (જેમ કે મોડ્યુલર કિચન, માસ્ટર બેડરૂમ કબાટ, પલંગ, ડાઇનિંગ કે લિવિંગ રૂમ)?\n"
+                        f"૩. આખા કામ માટે તમારું અંદાજિત બજેટ કેટલું રાખેલું છે?\n\n"
+                        f"આપણે રૂમ મુજબ એક-એક કરીને આગળ વધીએ જેથી બજેટ અને ડિઝાઇન બંને તમારી પસંદગી મુજબ પરફેક્ટ બેસે! 🪵📐"
+                    )
+                elif lang == "hi":
+                    name_suffix = f", {name_title}" if first_name else ""
+                    return (
+                        f"आपके घर के प्रोजेक्ट के लिए बहुत-बहुत बधाई{name_suffix}! 🏡✨ हेरिटेज वुडवर्क्स में हम सीजन्ड सागवान/शीशम लकड़ी, IS 710 वाटरप्रूफ मरीन प्लाई और हेटीच जर्मन फिटिंग्स के साथ पूरे घर का फर्नीचर सीधे हमारे वर्कशॉप में तैयार करते हैं।\n\n"
+                        f"आपके घर की सही शुरुआत के लिए:\n"
+                        f"1. क्या यह आपका नया घर/फ्लैट है, या मौजूदा घर का रेनोवेशन? 🏠\n"
+                        f"2. शुरुआत में आप कौन से कमरों का काम प्लान करना चाहेंगे (जैसे मॉड्यूलर किचन, मास्टर बेडरूम वार्डरोब, बेड, डाइनिंग या लिविंग रूम)?\n"
+                        f"3. पूरे काम के लिए आपने लगभग कितना बजट सोचा हुआ है?\n\n"
+                        f"हम एक-एक कमरे के अनुसार आराम से समझ सकते हैं ताकि बजट और डिज़ाइन दोनों आपकी पसंद के अनुसार बिल्कुल सही बैठें! 🪵📐"
+                    )
+                name_suffix = f", {first_name} ji" if first_name else " ji"
+                return (
+                    f"Warmest congratulations on your home project{name_suffix}! 🏡✨ At Heritage Woodworks & Joinery, we design and handcraft complete home woodwork directly in our workshop with seasoned timber, certified IS 710 BWP marine ply, and German soft-close fittings.\n\n"
+                    f"To help us guide you with the best design and budget plan:\n"
+                    f"1. Is this a brand-new home/possession, or a renovation of your existing space? 🏠\n"
+                    f"2. Which rooms and furniture pieces are you planning (e.g., modular kitchen, master bedroom wardrobes, hydraulic bed, living room)?\n"
+                    f"3. Do you have an approximate overall budget in mind for the woodwork?\n\n"
+                    f"We can go room by room to help you plan the layout, materials, and approximate budget smoothly! 🪵📐"
+                )
 
             # Item-specific questions
             if any(k in p_lower for k in ["sofa", "couch", "સોફા", "सोफा"]):
@@ -2678,27 +4281,27 @@ class CarpenterAgent:
             if lang == "gu":
                 name_suffix = f", {name_title}" if first_name else ""
                 return (
-                    f"ઉત્તમ સવાલ{name_suffix}! સાચું લાકડું પસંદ કરવું એ જ સારા ફર્નિચરનું રહસ્ય છે:\n\n"
-                    f"- *સાગવાન (Teak)*: કુદરતી તેલ વાળું લાકડું, 100% ઊધઈ-પ્રૂફ, આજીવન ચાલતા ફર્નિચર અને દરવાજા માટે શ્રેષ્ઠ.\n"
+                    f"ઉત્તમ સવાલ{name_suffix}! સાચું લાકડું પસંદ કરવું એ જ સારા ફર્નિચરનું રહસ્ય છે: 🪵\n\n"
+                    f"- *સાગવાન (Teak)*: કુદરતી તેલ વાળું, ઊધઈ સામે ઉચ્ચ કુદરતી પ્રતિકાર, આજીવન ચાલતા ફર્નિચર અને દરવાજા માટે શ્રેષ્ઠ.\n"
                     f"- *શીશમ (Rosewood)*: વજનદાર, મજબૂત અને ડ્યુઅલ-ટોન કુદરતી રેસા વાળું. ડાઇનિંગ ટેબલ અને સોફા માટે શ્રેષ્ઠ.\n"
-                    f"• *IS 710 BWP મરીન પ્લાય*: વોટરપ્રૂફ, કિચન અને કબાટ માટે શ્રેષ્ઠ, 1mm મેટ/એક્રેલિક ફિનિશ સાથે.\n\n"
+                    f"• *IS 710 BWP મરીન પ્લાય*: બોઇલિંગ વોટરપ્રૂફ, કિચન અને કબાટ માટે શ્રેષ્ઠ, 1mm મેટ/એક્રેલિક ફિનિશ સાથે.\n\n"
                     f"તમે કેવો લૂક પસંદ કરો છો — કુદરતી લાકડાનો કે મોર્ડન મેટ કલર? 🪵"
                 )
             elif lang == "hi":
                 name_suffix = f", {name_title}" if first_name else ""
                 return (
-                    f"बहुत अच्छा सवाल{name_suffix}! सही लकड़ी चुनना ही मजबूत फर्नीचर का राज़ है:\n\n"
-                    f"- *सागवान (Teak)*: प्राकृतिक तेल से भरपूर, 100% दीमक-रोधी, हमेशा चलने वाले फर्नीचर और दरवाजों के लिए सर्वश्रेष्ठ।\n"
+                    f"बहुत अच्छा सवाल{name_suffix}! सही लकड़ी चुनना ही मजबूत फर्नीचर का राज़ है: 🪵\n\n"
+                    f"- *सागवान (Teak)*: प्राकृतिक तेल से भरपूर, दीमक के प्रति अत्यधिक प्रतिरोधी, हमेशा चलने वाले फर्नीचर और दरवाजों के लिए सर्वश्रेष्ठ।\n"
                     f"- *शीशम (Rosewood)*: भारी, मजबूत और शानदार प्राकृतिक रेशों वाला। डाइनिंग और सोफा के लिए उत्तम।\n"
-                    f"• *IS 710 BWP मरीन प्लाई*: वाटरप्रूफ, किचन और वार्डरोब के लिए बेस्ट, 1mm मैट/PU फिनिश के साथ।\n\n"
+                    f"• *IS 710 BWP मरीन प्लाई*: बॉइलिंग वाटरप्रूफ, किचन और वार्डरोब के लिए बेस्ट, 1mm मैट/PU फिनिश के साथ।\n\n"
                     f"आप किस तरह का फिनिश पसंद करेंगे — नेचुरल वुड ग्रेन या मॉडर्न मैट? 🪵"
                 )
             name_suffix = f", {first_name}" if first_name else ""
             return (
-                f"Excellent question{name_suffix}! Choosing the right timber is 80% of fine woodworking:\n\n"
-                f"- *Teak (Sagwan)*: High natural oil content, 100% termite proof, ideal for lifetime pieces and doors.\n"
+                f"Excellent question{name_suffix}! Choosing the right timber is 80% of fine woodworking: 🪵\n\n"
+                f"- *Teak (Sagwan)*: High natural oil content, exceptional natural termite resistance, ideal for lifetime pieces and doors.\n"
                 f"- *Sheesham*: Hard, dense, with striking dual-tone grain. Perfect for dining sets & sturdy beds.\n"
-                f"- *IS 710 BWP Marine Ply*: Waterproof, best for kitchens & wardrobes, paired with *1mm Matte/PU finish*.\n\n"
+                f"- *IS 710 BWP Marine Ply*: Boiling water proof under IS 710 standards, best for kitchens & wardrobes, paired with *1mm Matte/PU finish*.\n\n"
                 f"Do you have a specific finish in mind, like warm natural grains or modern matte solid colors? 🪵"
             )
 
@@ -2801,12 +4404,32 @@ class CarpenterAgent:
         response_text = ""
         source = "domain_engine"
 
-        # Real-time Master Carpenter Engine (Executes in <5ms to guarantee 3-4s WhatsApp replies with typing presence)
-        response_text = self._generate_fallback_response(session, message_text)
-        source = "master_carpenter_engine"
+        # Check if live Gemini AI generation should be invoked
+        use_gemini = (
+            getattr(self, "gemini_configured", False)
+            and bool(getattr(self, "_api_key", None))
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        )
+
+        if use_gemini:
+            try:
+                ai_text = self._generate_gemini_response(session, message_text)
+                if ai_text:
+                    response_text = ai_text
+                    source = f"gemini_{self._model}"
+            except Exception as e:
+                logger.warning(f"Gemini generation error: {e}. Falling back to domain engine.")
+
+        # Fallback to deterministic master carpenter engine if Gemini was not used or failed
+        if not response_text:
+            response_text = self._generate_fallback_response(session, message_text)
+            source = "master_carpenter_engine"
 
         # Update stage transition
-        session.lead_status = state_machine.evaluate_transition(mem, message_text)
+        if getattr(session, "human_handover", False) or session.lead_status == "HUMAN_HANDOVER":
+            session.lead_status = "HUMAN_HANDOVER"
+        else:
+            session.lead_status = state_machine.evaluate_transition(mem, message_text)
 
         # Store model response in session
         session.history.append(
